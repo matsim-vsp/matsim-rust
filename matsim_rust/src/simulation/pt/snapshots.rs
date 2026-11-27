@@ -155,6 +155,11 @@ pub fn replay(
 #[cfg(test)]
 mod tests {
     use super::{Snapshot, SnapshotService, StopEvent, replay};
+    use crate::simulation::config::{CommandLineArgs, Config};
+    use crate::simulation::events::utils::read_events;
+    use crate::simulation::events::{
+        EventsManager, VehicleArrivesAtFacilityEvent, VehicleDepartsAtFacilityEvent,
+    };
     use crate::simulation::id::Id;
     use crate::simulation::pt::driver::tests::SIX;
     use crate::simulation::pt::forecast::tests::{departure_of, two_routes};
@@ -163,9 +168,14 @@ mod tests {
     };
     use crate::simulation::pt::schedule::TransitSimSchedule;
     use crate::simulation::pt::time_rules::StopTimes;
-    use crate::simulation::scenario::transit::StopIndexInRoute;
+    use crate::simulation::scenario::prepare::prepare_for_sim::prepare_for_sim;
+    use crate::simulation::scenario::transit::{DepartureIndex, StopIndexInRoute};
+    use crate::simulation::scenario::{ControllerScenario, Scenario};
     use crate::simulation::time::SimTime;
     use macros::deterministic_id_test;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
     use std::time::Duration;
 
     use StopEventKind::{Arrival, Departure};
@@ -321,6 +331,180 @@ mod tests {
                 event(&schedule, "a", Arrival, "1", 300),
                 event(&schedule, "b", Arrival, "1", 0),
             ],
+        );
+    }
+
+    /// Replays the stop events of a run of the engine (`events`, of the scenario in `config`)
+    /// like a router that applies the snapshots to the times of snapshot 0, and checks at snapshot
+    /// 0 and after each snapshot, for every event not observed before its bound, that the
+    /// forecast is never later than the execution, and that it is exact as long as nothing
+    /// unforeseen happened: always without `disturbed`, otherwise once the bound is after the
+    /// disturbed event (departure id, stop index, kind), which carries an exogenous delay that the
+    /// forecast cannot know.
+    fn check(config: &str, events: &str, disturbed: Option<(&str, usize, StopEventKind)>) {
+        let config = Config::from_args(CommandLineArgs::new_with_path(config));
+        let ticks_per_second = config.qsim().ticks_per_second;
+        let mut scenario = Scenario::load(config);
+        prepare_for_sim(&mut scenario).unwrap();
+        let scenario: ControllerScenario = scenario.into();
+        let schedule = &scenario.transit_sim_schedule;
+
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let mut manager = EventsManager::new();
+        let sink = observed.clone();
+        manager.on::<VehicleArrivesAtFacilityEvent, _>(move |e| {
+            sink.borrow_mut().push(StopEvent {
+                vehicle: e.vehicle.clone(),
+                observation: StopObservation {
+                    kind: Arrival,
+                    facility: e.facility.clone(),
+                    time: e.time,
+                },
+            });
+        });
+        let sink = observed.clone();
+        manager.on::<VehicleDepartsAtFacilityEvent, _>(move |e| {
+            sink.borrow_mut().push(StopEvent {
+                vehicle: e.vehicle.clone(),
+                observation: StopObservation {
+                    kind: Departure,
+                    facility: e.facility.clone(),
+                    time: e.time,
+                },
+            });
+        });
+        read_events(&mut manager, events).unwrap();
+        let stop_events = observed.take();
+
+        let departure_of_vehicle: HashMap<_, _> = schedule
+            .schedule()
+            .indexed_departures()
+            .map(|(departure, _)| (schedule.vehicle(departure).clone(), departure))
+            .collect();
+        // The executed times per departure; event `2 * stop` is the arrival, `2 * stop + 1` the
+        // departure.
+        let mut executed: HashMap<DepartureIndex, Vec<SimTime>> = HashMap::new();
+        for event in &stop_events {
+            executed
+                .entry(departure_of_vehicle[&event.vehicle])
+                .or_default()
+                .push(event.observation.time);
+        }
+        let name = |departure: DepartureIndex| {
+            schedule
+                .schedule()
+                .departure(departure)
+                .id
+                .external()
+                .to_string()
+        };
+        let disturbed_time = disturbed.map(|(id, stop, kind)| {
+            let offset = 2 * stop + usize::from(kind == Departure);
+            executed[&departure_of(schedule, id)][offset]
+        });
+
+        let mut service = SnapshotService::new(schedule, ticks_per_second, Duration::from_secs(60));
+        let mut current: HashMap<DepartureIndex, Vec<StopTimes>> = schedule
+            .schedule()
+            .indexed_departures()
+            .map(|(departure, _)| (departure, service.forecast().times(departure).to_vec()))
+            .collect();
+
+        let verify = |id: u32,
+                      bound: SimTime,
+                      current: &HashMap<DepartureIndex, Vec<StopTimes>>| {
+            let exact = disturbed_time.is_none_or(|time| time < bound);
+            for (&departure, times) in &executed {
+                for (event, &actual) in times.iter().enumerate() {
+                    if actual < bound {
+                        continue;
+                    }
+                    let stop = event / 2;
+                    let (kind, forecast) = if event % 2 == 0 {
+                        (Arrival, current[&departure][stop].arrival)
+                    } else {
+                        (Departure, current[&departure][stop].departure)
+                    };
+                    let context = format!(
+                        "snapshot {id}, departure {}, stop {stop}, {kind:?}: forecast {forecast}, \
+                         execution {actual}",
+                        name(departure)
+                    );
+                    assert!(forecast <= actual, "The forecast is later: {context}");
+                    if exact {
+                        assert_eq!(actual, forecast, "The forecast is not exact: {context}");
+                    }
+                }
+            }
+        };
+
+        verify(0, SimTime::from_secs(0), &current);
+        for snapshot in replay(&mut service, stop_events) {
+            for (departure, change) in &snapshot.changes {
+                let times = current.get_mut(departure).unwrap();
+                times.truncate(change.from_stop.index());
+                times.extend(change.times.iter().copied());
+            }
+            verify(snapshot.id, snapshot.bound, &current);
+        }
+    }
+
+    const TUTORIAL_CONFIG: &str =
+        "./tests/resources/pt_tutorial/pt_tutorial_schedule_based_config.yml";
+    const DELAYS_CONFIG: &str = "./assets/pt_delays/pt_delays_config.yml";
+
+    fn check_delays(case: &str, disturbed: Option<(&str, usize, StopEventKind)>) {
+        check(
+            DELAYS_CONFIG,
+            &format!("./assets/pt_delays/expected_events_{case}/events.0.xml"),
+            disturbed,
+        );
+    }
+
+    #[deterministic_id_test]
+    fn snapshots_match_the_events_of_pt_tutorial() {
+        check(
+            TUTORIAL_CONFIG,
+            "./tests/resources/pt_tutorial/expected_events_schedule_based/events.0.xml",
+            None,
+        );
+    }
+
+    #[deterministic_id_test]
+    fn snapshots_match_the_events_of_pt_delays_base_case() {
+        check_delays("base_case", None);
+    }
+
+    #[deterministic_id_test]
+    fn snapshots_match_the_events_of_pt_delays_express_0805_late() {
+        check_delays("express_0805_late", Some(("express_0805", 1, Arrival)));
+    }
+
+    #[deterministic_id_test]
+    fn snapshots_match_the_events_of_pt_delays_feeder_0800_late() {
+        check_delays("feeder_0800_late", Some(("feeder_0800", 1, Arrival)));
+    }
+
+    #[deterministic_id_test]
+    fn snapshots_match_the_events_of_pt_delays_trunk_0815_late_2min() {
+        check_delays("trunk_0815_late_2min", Some(("trunk_0815", 0, Departure)));
+    }
+
+    #[deterministic_id_test]
+    fn snapshots_match_the_events_of_pt_delays_trunk_0815_late_5min() {
+        check_delays("trunk_0815_late_5min", Some(("trunk_0815", 0, Departure)));
+    }
+
+    #[deterministic_id_test]
+    fn snapshots_match_the_events_of_pt_delays_local_0800_late() {
+        check_delays("local_0800_late", Some(("local_0800", 0, Departure)));
+    }
+
+    #[deterministic_id_test]
+    fn snapshots_match_the_events_of_pt_delays_local_0800_late_before_center() {
+        check_delays(
+            "local_0800_late_before_center",
+            Some(("local_0800", 3, Arrival)),
         );
     }
 }
