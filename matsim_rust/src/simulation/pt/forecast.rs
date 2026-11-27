@@ -328,8 +328,59 @@ impl RouteForecast {
     }
 }
 
+/// The forecast of all departures of the schedule, one [`RouteForecast`] per route.
+pub struct ScheduleForecast {
+    /// The forecasts of the routes by their [`RouteIndex`].
+    routes: Vec<RouteForecast>,
+    /// The route and the sequence in it of each departure, by its [`DepartureIndex`].
+    positions: Vec<(RouteIndex, DepartureSequenceInRoute)>,
+}
+
+impl ScheduleForecast {
+    /// The forecast of all departures before anything is observed: the schedule with the time
+    /// rules of the drivers (snapshot 0).
+    pub fn new(schedule: &TransitSimSchedule, ticks_per_second: u32) -> Self {
+        let transit = schedule.schedule();
+        let routes = transit
+            .indexed_routes()
+            .map(|(route, _)| RouteForecast::new(schedule, route, ticks_per_second))
+            .collect();
+        let positions = transit
+            .indexed_departures()
+            .map(|(departure, _)| {
+                (
+                    transit.departure_route(departure),
+                    schedule.sequence(departure),
+                )
+            })
+            .collect();
+        Self { routes, positions }
+    }
+
+    /// The current forecast of `departure`, one entry per stop of its route.
+    pub fn times(&self, departure: DepartureIndex) -> &[StopTimes] {
+        let (route, sequence) = self.positions[departure.index()];
+        self.routes[route.index()].trips()[sequence.index()].times()
+    }
+
+    /// Records the next observed event of `departure`, see [`TripForecast::observe`].
+    pub fn observe(&mut self, departure: DepartureIndex, observation: &StopObservation) {
+        let (route, sequence) = self.positions[departure.index()];
+        self.routes[route.index()].observe(sequence, observation);
+    }
+
+    /// Recomputes the forecast of all routes for the snapshot with `bound` and returns the
+    /// changes, route by route in the order of the [`RouteIndex`], see [`RouteForecast::update`].
+    pub fn update(&mut self, bound: SimTime) -> Vec<(DepartureIndex, TripChange)> {
+        self.routes
+            .iter_mut()
+            .flat_map(|route| route.update(bound))
+            .collect()
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{RouteForecast, StopEventKind, StopObservation, TripChange, TripForecast};
     use crate::simulation::agents::agent::TransitDriverAgent;
     use crate::simulation::config::TransitSimulation;
@@ -527,7 +578,7 @@ mod tests {
 
     /// The route `R` of line `L` with the departures `b` (06:00), `a` (06:05) and `c` (06:10),
     /// and the route `R2` with the departure `x`, on the tutorial network.
-    fn two_routes() -> TransitSimSchedule {
+    pub(crate) fn two_routes() -> TransitSimSchedule {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE transitSchedule SYSTEM "http://www.matsim.org/files/dtd/transitSchedule_v1.dtd">
 <transitSchedule>
@@ -583,7 +634,7 @@ mod tests {
         )
     }
 
-    fn departure_of(schedule: &TransitSimSchedule, id: &str) -> DepartureIndex {
+    pub(crate) fn departure_of(schedule: &TransitSimSchedule, id: &str) -> DepartureIndex {
         let transit = schedule.schedule();
         transit
             .indexed_departures()

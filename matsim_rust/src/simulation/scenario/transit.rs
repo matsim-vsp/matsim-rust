@@ -353,6 +353,14 @@ impl TransitSchedule {
         &self.routes
     }
 
+    /// All routes with their indices, in the order of the indices.
+    pub fn indexed_routes(&self) -> impl Iterator<Item = (RouteIndex, &TransitRoute)> {
+        self.routes
+            .iter()
+            .enumerate()
+            .map(|(index, route)| (RouteIndex::new(index), route))
+    }
+
     pub fn routes_of(&self, line: &TransitLine) -> &[TransitRoute] {
         &self.routes[line.routes.clone()]
     }
