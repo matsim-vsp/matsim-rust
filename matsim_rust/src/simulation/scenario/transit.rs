@@ -455,6 +455,15 @@ impl TransitSchedule {
             .map(|(index, departure)| (DepartureIndex::new(index), departure))
     }
 
+    /// The departures of the route with their indices, in the order of the indices.
+    pub fn indexed_departures_of(
+        &self,
+        route: RouteIndex,
+    ) -> impl Iterator<Item = (DepartureIndex, &TransitDeparture)> {
+        let range = self.route(route).departures.clone();
+        range.map(|index| (DepartureIndex::new(index), &self.departures[index]))
+    }
+
     pub fn minimal_transfer_times(&self) -> &Vec<MinimalTransferTime> {
         &self.minimal_transfer_times
     }
