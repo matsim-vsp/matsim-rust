@@ -11,9 +11,9 @@ use crate::simulation::time::SimTime;
 
 /// Arrival and departure at a stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StopTimes {
-    pub(crate) arrival: SimTime,
-    pub(crate) departure: SimTime,
+pub struct StopTimes {
+    pub arrival: SimTime,
+    pub departure: SimTime,
 }
 
 /// The scheduled times of `departure` at `stop`.
