@@ -69,6 +69,8 @@ pub struct TripForecast {
     observed_times: Vec<SimTime>,
     /// The current forecast, one entry per stop; observed events have their observed time.
     forecast_times: Vec<StopTimes>,
+    /// Whether there are observations that the forecast does not include yet.
+    stale: bool,
 }
 
 impl TripForecast {
@@ -97,6 +99,7 @@ impl TripForecast {
             clock: SimClock::new(ticks_per_second),
             observed_times: Vec::new(),
             forecast_times: Vec::new(),
+            stale: true,
         };
         forecast.forecast_times = forecast.compute(SimTime::default(), None);
         forecast
@@ -153,6 +156,7 @@ impl TripForecast {
             );
         }
         self.observed_times.push(observation.time);
+        self.stale = true;
     }
 
     /// Recomputes the forecast for the snapshot with `bound`, which contains the events before
@@ -188,6 +192,7 @@ impl TripForecast {
             .zip(&self.forecast_times)
             .position(|(new, old)| new != old);
         self.forecast_times = new;
+        self.stale = false;
         first_index.map(|from| TripChange {
             from_stop: StopIndexInRoute::new(
                 u32::try_from(from).expect("A route has at most u32::MAX stops."),
@@ -256,6 +261,25 @@ impl TripForecast {
         times
     }
 
+    /// The forecast time of the first event that is not observed: the arrival at stop `e / 2`
+    /// for an even number `e` of observed events, else the departure. `None` if all events are
+    /// observed.
+    fn next_event_time(&self) -> Option<SimTime> {
+        let event = self.observed_times.len();
+        let times = self.forecast_times.get(event / 2)?;
+        Some(if event % 2 == 0 {
+            times.arrival
+        } else {
+            times.departure
+        })
+    }
+
+    /// Whether [`Self::update`] with `bound` can change the forecast without a change of the
+    /// predecessor: there are new observations, or the next event is forecast before `bound`.
+    fn may_change(&self, bound: SimTime) -> bool {
+        self.stale || self.next_event_time().is_some_and(|time| time < bound)
+    }
+
     /// The start of the tick after the one of `time`.
     fn next_tick(&self, time: SimTime) -> SimTime {
         self.clock
@@ -311,16 +335,27 @@ impl RouteForecast {
         self.trips[sequence.index()].observe(observation);
     }
 
-    /// Recomputes the forecast of all trips for the snapshot with `bound`, each with the fresh
+    /// Recomputes the forecast of the trips for the snapshot with `bound`, each with the fresh
     /// forecast of its predecessor, and returns the changes in the order of the sequences.
     ///
-    /// This recomputes all trips, which is simple but not fast.
+    /// A trip is recomputed only if it has observations that its forecast does not include
+    /// yet, if its next event is forecast before `bound` (it is overdue and gets raised), or if
+    /// the forecast of its predecessor changed in this update. Every other trip would keep its
+    /// forecast: its observations and its predecessor are unchanged, and the bound only
+    /// affects the next event, which is already forecast at `bound` or later.
     pub fn update(&mut self, bound: SimTime) -> Vec<(DepartureIndex, TripChange)> {
         let mut changes = Vec::new();
+        let mut predecessor_changed = false;
         for position in 0..self.trips.len() {
             let (done, rest) = self.trips.split_at_mut(position);
             let trip = &mut rest[0];
-            if let Some(change) = trip.update(bound, done.last()) {
+            if !predecessor_changed && !trip.may_change(bound) {
+                // Unchanged, so it does not change its successor either.
+                continue;
+            }
+            let change = trip.update(bound, done.last());
+            predecessor_changed = change.is_some();
+            if let Some(change) = change {
                 changes.push((trip.departure(), change));
             }
         }
