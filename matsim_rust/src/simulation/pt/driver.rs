@@ -7,12 +7,15 @@ use crate::simulation::agents::agent::{
 use crate::simulation::controller::ThreadLocalComputationalEnvironment;
 use crate::simulation::id::Id;
 use crate::simulation::pt::schedule::{DepartureSequenceInRoute, TransitSimSchedule};
+use crate::simulation::pt::time_rules::{
+    StopTimes, apply_stop_time_constraints, next_arrival, scheduled_times,
+};
 use crate::simulation::scenario::Coordinate;
 use crate::simulation::scenario::network::Link;
 use crate::simulation::scenario::population::InternalPerson;
 use crate::simulation::scenario::transit::{
     DepartureIndex, RouteIndex, StopIndexInRoute, TransitDeparture, TransitLine, TransitRoute,
-    TransitRouteStop, TransitSchedule, TransitStopFacility,
+    TransitSchedule, TransitStopFacility,
 };
 use crate::simulation::scenario::vehicles::InternalVehicle;
 use crate::simulation::time::SimTime;
@@ -26,42 +29,11 @@ static NO_COORDINATE: Coordinate = Coordinate {
     z: 0.0,
 };
 
-/// Arrival and departure at a stop.
-#[derive(Clone, Copy)]
-struct StopTimes {
-    arrival: SimTime,
-    departure: SimTime,
-}
-
-/// The scheduled times of `departure` at `stop`.
-fn scheduled_times(departure: &TransitDeparture, stop: &TransitRouteStop) -> StopTimes {
-    let offset = |offset: Option<std::time::Duration>| {
-        let offset =
-            offset.expect("TransitSimSchedule::build checks that every stop has an offset.");
-        departure.departure_time + SimTime::from_duration(offset)
-    };
-    StopTimes {
-        arrival: offset(stop.arrival()),
-        departure: offset(stop.departure()),
-    }
-}
-
 /// The link where a driver starts its departure.
 fn start_link<'a>(schedule: &'a TransitSchedule, route: &'a TransitRoute) -> &'a Id<Link> {
     schedule
         .start_link(route)
         .expect("TransitSimSchedule::build checks that every stop has a link.")
-}
-
-/// Applies the arrival constraint and the scheduled departure to a vehicle at a stop.
-/// Like SBB, a vehicle never arrives before `earliest_arrival` and never departs before its arrival
-/// or its scheduled departure. A shorter halt can therefore absorb arrival delays.
-fn apply_stop_time_constraints(scheduled: StopTimes, earliest_arrival: SimTime) -> StopTimes {
-    let arrival = scheduled.arrival.max(earliest_arrival);
-    StopTimes {
-        arrival,
-        departure: scheduled.departure.max(arrival),
-    }
 }
 
 /// Creates the driver of a departure when it starts, see [`WaitingDriver`].
@@ -373,13 +345,14 @@ impl TransitDriverLogic for PlannedDriver {
             "Transit driver {} cannot depart from its last stop to another stop.",
             self.id()
         );
-        let delay = now.duration_since(self.plan.scheduled[self.stop.index()].departure);
+        let scheduled_departure = self.plan.scheduled[self.stop.index()].departure;
         self.stop = self.stop.next();
-        // Unlike SBB, preserve the travel time after a late departure. Recompute the delay at
-        // every departure, so that time recovered during a halt is not carried forward again.
-        self.next_time = (self.plan.scheduled[self.stop.index()].arrival
-            + SimTime::from_duration(delay))
-        .max(earliest_arrival);
+        self.next_time = next_arrival(
+            scheduled_departure,
+            now,
+            self.plan.scheduled[self.stop.index()].arrival,
+            earliest_arrival,
+        );
     }
 }
 
@@ -446,13 +419,14 @@ impl ActivityLogic for FinishedDriver {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{PlannedDriver, PlannedStart, StopTimes, WaitingDriver};
+    use super::{PlannedDriver, PlannedStart, WaitingDriver};
     use crate::simulation::InternalAttributes;
     use crate::simulation::agents::agent::{TransitDriverAgent, TransitDriverLogic};
     use crate::simulation::config::TransitSimulation;
     use crate::simulation::pt::schedule::{
         TransitSimSchedule, give_each_departure_its_own_vehicle,
     };
+    use crate::simulation::pt::time_rules::StopTimes;
     use crate::simulation::scenario::network::Network;
     use crate::simulation::scenario::population::Population;
     use crate::simulation::scenario::transit::{DepartureIndex, TransitSchedule};
