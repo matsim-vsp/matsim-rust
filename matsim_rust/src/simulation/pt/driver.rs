@@ -366,6 +366,7 @@ impl TransitDriverLogic for PlannedDriver {
             apply_stop_time_constraints(self.plan.scheduled[self.stop.index()], now).departure;
     }
 
+    /// Calculates the next arrival at the next stop after departing from the current stop.
     fn notify_stop_departed(&mut self, earliest_arrival: SimTime, now: SimTime) {
         assert!(
             !self.upcoming_stops().is_empty(),
