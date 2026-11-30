@@ -1,27 +1,3 @@
-//! A thread that closes the snapshots of the transit forecast while the mobsim runs.
-//!
-//! The mobsim runs on `P` partition threads. Once per snapshot interval Δ, a collector on each
-//! partition sends a [`PartitionReport`]: after its last step before `k · Δ`, it reports the stop
-//! events that it produced since its last report, also if there are none. Partitions may run
-//! ahead of each other, so the thread buffers the reports. Snapshot `k` is closed as soon as all
-//! `P` partitions reported it, and its [`Snapshot`] is handed to the `output` closure as a
-//! [`TimetableMessage::Delta`].
-//!
-//! At the start of each iteration (the controller's before-mobsim step), the thread gets
-//! [`SnapshotInput::IterationStart`] and starts again from snapshot 0. Snapshot 0 itself is not
-//! sent, since it can be computed from the schedule.
-//!
-//! Usage, with [`timetable_snapshots`]:
-//!
-//! ```ignore
-//! let (extension, snapshots) = timetable_snapshots(Duration::from_secs(60), output);
-//! ControllerBuilder::default_with_scenario(scenario).extension(extension).build()?.run();
-//! snapshots.join();
-//! ```
-//!
-//! The channel to the thread is unbounded, so that partitions never wait for it. The thread ends
-//! when all senders are dropped.
-
 use crate::simulation::config::TransitSimulation;
 use crate::simulation::controller::controller::Extension;
 use crate::simulation::events::{
@@ -31,7 +7,7 @@ use crate::simulation::framework_events::{ControllerEvent, MobsimEvent, MobsimEv
 use crate::simulation::logging::init_std_out_logging_thread_local;
 use crate::simulation::pt::forecast::{StopEventKind, StopObservation};
 use crate::simulation::pt::schedule::TransitSimSchedule;
-use crate::simulation::pt::snapshots::{Snapshot, SnapshotService, StopEvent};
+use crate::simulation::pt::snapshots::{Snapshot, SnapshotService, TransitStopEvent};
 use crate::simulation::scenario::ControllerScenario;
 use crate::simulation::time::SimTime;
 use std::cell::RefCell;
@@ -47,15 +23,13 @@ use tracing::{info, warn};
 /// What a partition sends after its last step before `snapshot_id · Δ`: the stop events that it
 /// produced since its last report. A partition reports every interval, also without events.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PartitionReport {
-    /// The iteration of the mobsim that produced the events.
+pub struct PartitionReportMessage {
     pub iteration: u32,
-    /// The rank of the reporting partition.
     pub rank: u32,
     /// The snapshot whose bound the partition has reached.
     pub snapshot_id: u32,
     /// The stop events since the last report, in the order of their production.
-    pub events: Vec<StopEvent>,
+    pub events: Vec<TransitStopEvent>,
 }
 
 /// The input of the snapshot thread.
@@ -64,7 +38,7 @@ pub enum SnapshotInput {
     /// A new iteration starts; the thread starts again from snapshot 0.
     IterationStart(u32),
     /// A report of a partition.
-    Report(PartitionReport),
+    Report(PartitionReportMessage),
 }
 
 /// What the snapshot thread sends. Snapshot 0 is not sent, since it can be computed from the
@@ -77,7 +51,7 @@ pub enum TimetableMessage {
     Delta { iteration: u32, snapshot: Snapshot },
 }
 
-/// Collects the stop events of one partition and sends a [`PartitionReport`] for every snapshot
+/// Collects the stop events of one partition and sends a [`PartitionReportMessage`] for every snapshot
 /// bound that the partition passes, see [`TransitStopEventHandler::register`].
 pub(crate) struct TransitStopEventHandler {
     rank: u32,
@@ -85,7 +59,7 @@ pub(crate) struct TransitStopEventHandler {
     /// The id of the snapshot that the next report is for; starts at 1 in every iteration.
     next_id: u32,
     /// The stop events since the last report.
-    events: Vec<StopEvent>,
+    events: Vec<TransitStopEvent>,
     sender: Sender<SnapshotInput>,
 }
 
@@ -109,7 +83,7 @@ impl TransitStopEventHandler {
     ) {
         let sink = collector.clone();
         events.on::<VehicleArrivesAtFacilityEvent, _>(move |e| {
-            sink.borrow_mut().events.push(StopEvent {
+            sink.borrow_mut().events.push(TransitStopEvent {
                 vehicle: e.vehicle.clone(),
                 observation: StopObservation {
                     kind: StopEventKind::Arrival,
@@ -120,7 +94,7 @@ impl TransitStopEventHandler {
         });
         let sink = collector.clone();
         events.on::<VehicleDepartsAtFacilityEvent, _>(move |e| {
-            sink.borrow_mut().events.push(StopEvent {
+            sink.borrow_mut().events.push(TransitStopEvent {
                 vehicle: e.vehicle.clone(),
                 observation: StopObservation {
                     kind: StopEventKind::Departure,
@@ -154,7 +128,7 @@ impl TransitStopEventHandler {
 
     /// Sends the buffered events as the report for `next_id` and advances it.
     fn report(&mut self, iteration: u32) {
-        let report = PartitionReport {
+        let report = PartitionReportMessage {
             iteration,
             rank: self.rank,
             snapshot_id: self.next_id,
@@ -198,7 +172,7 @@ struct Iteration {
     /// The id of the next snapshot to close.
     next_id: u32,
     /// The reports of snapshots that are not closed yet, by snapshot id.
-    pending: BTreeMap<u32, Vec<PartitionReport>>,
+    pending: BTreeMap<u32, Vec<PartitionReportMessage>>,
     statistics: Statistics,
 }
 
@@ -206,7 +180,7 @@ struct Iteration {
 ///
 /// `output` receives the messages in order. The thread ends when all senders of the returned
 /// channel are dropped.
-pub fn spawn_snapshot_thread(
+fn spawn_snapshot_thread(
     schedule: Arc<TransitSimSchedule>,
     ticks_per_second: u32,
     interval: Duration,
@@ -267,6 +241,8 @@ pub fn spawn_snapshot_thread(
 
 /// The handle of the snapshot thread that [`timetable_snapshots`] starts, see
 /// [`SnapshotThread::join`].
+///
+/// Needed because the thread is started when the controller is built.
 pub struct SnapshotThread {
     handle: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
@@ -290,8 +266,6 @@ impl SnapshotThread {
 /// forecast every `interval` of simulated time and hands [`TimetableMessage`]s to `output`: an
 /// `IterationStart` before each mobsim, then the changes of each snapshot. Requires schedule-based
 /// transit; the extension panics otherwise. The thread starts when the controller is built.
-///
-/// [`ControllerBuilder::extension`]: crate::simulation::controller::controller::ControllerBuilder::extension
 pub fn timetable_snapshots(
     interval: Duration,
     output: impl FnMut(TimetableMessage) + Send + 'static,
@@ -357,7 +331,7 @@ impl Iteration {
     /// Buffers `report` and closes all snapshots that are complete now.
     fn add(
         &mut self,
-        report: PartitionReport,
+        report: PartitionReportMessage,
         num_parts: u32,
         output: &mut impl FnMut(TimetableMessage),
     ) {
@@ -389,7 +363,8 @@ impl Iteration {
         {
             let mut reports = self.pending.remove(&self.next_id).unwrap();
             reports.sort_by_key(|r| r.rank);
-            let mut events: Vec<StopEvent> = reports.into_iter().flat_map(|r| r.events).collect();
+            let mut events: Vec<TransitStopEvent> =
+                reports.into_iter().flat_map(|r| r.events).collect();
             // A vehicle can depart on one partition and arrive on another within the same
             // interval, so the events of the partitions must be merged by time. The events of one
             // vehicle at the same time come from one partition in their order, which the stable

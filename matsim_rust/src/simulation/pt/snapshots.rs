@@ -22,7 +22,7 @@ use std::time::Duration;
 /// An arrival at or a departure from a stop, as `VehicleArrivesAtFacilityEvent` and
 /// `VehicleDepartsAtFacilityEvent` report it.
 #[derive(Debug, Clone, PartialEq)]
-pub struct StopEvent {
+pub struct TransitStopEvent {
     pub vehicle: Id<InternalVehicle>,
     pub observation: StopObservation,
 }
@@ -89,7 +89,7 @@ impl SnapshotService {
     /// Records a stop event of the next snapshot, i.e. before [`Self::next_bound`].
     ///
     /// Panics if the event belongs to a later snapshot or if its vehicle serves no departure.
-    pub fn observe(&mut self, event: &StopEvent) {
+    pub fn observe(&mut self, event: &TransitStopEvent) {
         let bound = self.next_bound();
         assert!(
             event.observation.time < bound,
@@ -128,7 +128,7 @@ impl SnapshotService {
 /// Panics if the events are not sorted by time.
 pub fn replay(
     snapshots: &mut SnapshotService,
-    events: impl IntoIterator<Item = StopEvent>,
+    events: impl IntoIterator<Item = TransitStopEvent>,
 ) -> Vec<Snapshot> {
     let mut closed = Vec::new();
     let mut last = None;
@@ -154,7 +154,7 @@ pub fn replay(
 
 #[cfg(test)]
 mod tests {
-    use super::{Snapshot, SnapshotService, StopEvent, replay};
+    use super::{Snapshot, SnapshotService, TransitStopEvent, replay};
     use crate::simulation::id::Id;
     use crate::simulation::pt::driver::tests::SIX;
     use crate::simulation::pt::forecast::tests::{departure_of, two_routes};
@@ -190,8 +190,8 @@ mod tests {
         kind: StopEventKind,
         facility: &str,
         seconds: u64,
-    ) -> StopEvent {
-        StopEvent {
+    ) -> TransitStopEvent {
+        TransitStopEvent {
             vehicle: schedule.vehicle(departure_of(schedule, id)).clone(),
             observation: StopObservation {
                 kind,
