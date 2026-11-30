@@ -11,15 +11,35 @@
 //! [`SnapshotInput::IterationStart`] and starts again from snapshot 0. Snapshot 0 itself is not
 //! sent, since it can be computed from the schedule.
 //!
+//! Usage, with [`timetable_snapshots`]:
+//!
+//! ```ignore
+//! let (extension, snapshots) = timetable_snapshots(Duration::from_secs(60), output);
+//! ControllerBuilder::default_with_scenario(scenario).extension(extension).build()?.run();
+//! snapshots.join();
+//! ```
+//!
 //! The channel to the thread is unbounded, so that partitions never wait for it. The thread ends
 //! when all senders are dropped.
 
+use crate::simulation::config::TransitSimulation;
+use crate::simulation::controller::controller::Extension;
+use crate::simulation::events::{
+    EventsManager, VehicleArrivesAtFacilityEvent, VehicleDepartsAtFacilityEvent,
+};
+use crate::simulation::framework_events::{ControllerEvent, MobsimEvent, MobsimEventsManager};
 use crate::simulation::logging::init_std_out_logging_thread_local;
+use crate::simulation::pt::forecast::{StopEventKind, StopObservation};
 use crate::simulation::pt::schedule::TransitSimSchedule;
 use crate::simulation::pt::snapshots::{Snapshot, SnapshotService, StopEvent};
+use crate::simulation::scenario::ControllerScenario;
+use crate::simulation::time::SimTime;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::mem;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -55,6 +75,96 @@ pub enum TimetableMessage {
     IterationStart(u32),
     /// The changes that snapshot `snapshot.id` of `iteration` brings.
     Delta { iteration: u32, snapshot: Snapshot },
+}
+
+/// Collects the stop events of one partition and sends a [`PartitionReport`] for every snapshot
+/// bound that the partition passes, see [`TransitStopEventHandler::register`].
+pub(crate) struct TransitStopEventHandler {
+    rank: u32,
+    interval: Duration,
+    /// The id of the snapshot that the next report is for; starts at 1 in every iteration.
+    next_id: u32,
+    /// The stop events since the last report.
+    events: Vec<StopEvent>,
+    sender: Sender<SnapshotInput>,
+}
+
+impl TransitStopEventHandler {
+    pub(crate) fn new(rank: u32, interval: Duration, sender: Sender<SnapshotInput>) -> Self {
+        Self {
+            rank,
+            interval,
+            next_id: 1,
+            events: Vec::new(),
+            sender,
+        }
+    }
+
+    /// Buffers the stop events of the partition and reports them at the snapshot bounds and at
+    /// the end of each iteration's mobsim.
+    pub(crate) fn register(
+        collector: Rc<RefCell<Self>>,
+        events: &mut EventsManager,
+        mobsim: &mut MobsimEventsManager,
+    ) {
+        let sink = collector.clone();
+        events.on::<VehicleArrivesAtFacilityEvent, _>(move |e| {
+            sink.borrow_mut().events.push(StopEvent {
+                vehicle: e.vehicle.clone(),
+                observation: StopObservation {
+                    kind: StopEventKind::Arrival,
+                    facility: e.facility.clone(),
+                    time: e.time,
+                },
+            });
+        });
+        let sink = collector.clone();
+        events.on::<VehicleDepartsAtFacilityEvent, _>(move |e| {
+            sink.borrow_mut().events.push(StopEvent {
+                vehicle: e.vehicle.clone(),
+                observation: StopObservation {
+                    kind: StopEventKind::Departure,
+                    facility: e.facility.clone(),
+                    time: e.time,
+                },
+            });
+        });
+        mobsim.on_event(move |event| {
+            let mut collector = collector.borrow_mut();
+            match &event.payload {
+                MobsimEvent::BeforeSimStep(step) => {
+                    // The step at `step.time` is the first one at or after the bound, so all
+                    // buffered events come from earlier steps and lie before the bound.
+                    while step.time
+                        >= SimTime::from_duration(collector.interval * collector.next_id)
+                    {
+                        collector.report(event.meta.iteration);
+                    }
+                }
+                MobsimEvent::BeforeCleanup => {
+                    // The last, incomplete interval. All partitions run the same ticks, so they
+                    // report the same last id.
+                    collector.report(event.meta.iteration);
+                    collector.next_id = 1;
+                }
+                MobsimEvent::Initialized | MobsimEvent::AfterSimStep(_) => {}
+            }
+        });
+    }
+
+    /// Sends the buffered events as the report for `next_id` and advances it.
+    fn report(&mut self, iteration: u32) {
+        let report = PartitionReport {
+            iteration,
+            rank: self.rank,
+            snapshot_id: self.next_id,
+            events: mem::take(&mut self.events),
+        };
+        self.next_id += 1;
+        self.sender
+            .send(SnapshotInput::Report(report))
+            .expect("The snapshot thread has ended, probably after a panic.");
+    }
 }
 
 /// Statistics of one iteration.
@@ -153,6 +263,94 @@ pub fn spawn_snapshot_thread(
         })
         .unwrap();
     (sender, handle)
+}
+
+/// The handle of the snapshot thread that [`timetable_snapshots`] starts, see
+/// [`SnapshotThread::join`].
+pub struct SnapshotThread {
+    handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+}
+
+impl SnapshotThread {
+    /// Waits until the snapshot thread has ended. Call it after `Controller::run` returned;
+    /// earlier, it blocks, since the partitions and the controller still hold senders.
+    ///
+    /// Panics if the thread was never started, i.e. the extension was not added to the controller
+    /// or the controller was not built, and if the thread panicked.
+    pub fn join(self) {
+        let handle = self.handle.lock().unwrap().take().expect(
+            "The snapshot thread was never started: the extension was not added to the \
+                 controller, or the controller was not built.",
+        );
+        handle.join().expect("The snapshot thread panicked.");
+    }
+}
+
+/// An extension for [`ControllerBuilder::extension`] that takes a snapshot of the transit
+/// forecast every `interval` of simulated time and hands [`TimetableMessage`]s to `output`: an
+/// `IterationStart` before each mobsim, then the changes of each snapshot. Requires schedule-based
+/// transit; the extension panics otherwise. The thread starts when the controller is built.
+///
+/// [`ControllerBuilder::extension`]: crate::simulation::controller::controller::ControllerBuilder::extension
+pub fn timetable_snapshots(
+    interval: Duration,
+    output: impl FnMut(TimetableMessage) + Send + 'static,
+) -> (
+    impl FnOnce(&ControllerScenario) -> Extension + 'static,
+    SnapshotThread,
+) {
+    let slot = Arc::new(Mutex::new(None));
+    let thread = SnapshotThread {
+        handle: slot.clone(),
+    };
+    let extension = move |scenario: &ControllerScenario| {
+        let config = &scenario.core.config;
+        assert!(
+            matches!(
+                config.transit().simulation,
+                TransitSimulation::ScheduleBasedTeleportation
+            ),
+            "Timetable snapshots require schedule-based transit."
+        );
+        let num_parts = config.partitioning().num_parts;
+        let (sender, handle) = spawn_snapshot_thread(
+            scenario.transit_sim_schedule.clone(),
+            config.qsim().ticks_per_second,
+            interval,
+            num_parts,
+            output,
+        );
+        *slot.lock().unwrap() = Some(handle);
+
+        let mut extension = Extension::default();
+        for rank in 0..num_parts {
+            let sender = sender.clone();
+            extension.worker_listeners.insert(
+                rank,
+                vec![Box::new(move |events, mobsim, _partition, _migration| {
+                    let collector = Rc::new(RefCell::new(TransitStopEventHandler::new(
+                        rank, interval, sender,
+                    )));
+                    TransitStopEventHandler::register(collector, events, mobsim);
+                })],
+            );
+        }
+        // The controller listener is dropped with the controller in `Controller::run`, like the
+        // collectors with the workers, so the channel closes after `run`.
+        extension
+            .controller_listeners
+            .push(Box::new(move |controller| {
+                controller.on_event(move |event| {
+                    if let ControllerEvent::BeforeMobsim(_) = &event.payload {
+                        sender
+                            .send(SnapshotInput::IterationStart(event.meta.iteration))
+                            .expect("The snapshot thread has ended, probably after a panic.");
+                    }
+                });
+            }));
+        extension
+    };
+    (extension, thread)
 }
 
 impl Iteration {
