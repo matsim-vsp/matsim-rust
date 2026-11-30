@@ -1,0 +1,323 @@
+//! A routing adapter that also streams the timetable snapshots to the routers.
+//!
+//! Besides answering routing requests like [`RoutingServiceAdapter`](super::RoutingServiceAdapter),
+//! it sends the messages of the snapshot thread to every router over `TimetableService.UpdateTimetable`.
+//! There is one ordered stream per router, which is opened with the first timetable message.
+
+use super::{InternalRoutingResponse, RoutingAdapterMessage};
+use crate::external_services::{RequestAdapter, RequestAdapterFactory};
+use crate::generated::routing::routing_service_client::RoutingServiceClient;
+use crate::generated::routing::timetable_service_client::TimetableServiceClient;
+use crate::generated::routing::timetable_update::Update;
+use crate::generated::routing::{
+    BaseDeparture, BaseRoute, IterationStart, Request, TimetableDelta, TimetableUpdate, TripUpdate,
+};
+use crate::simulation::config::Config;
+use crate::simulation::data_structures::RingIter;
+use crate::simulation::pt::snapshot_thread::{BaseTimetable, TimetableMessage};
+use crate::simulation::pt::snapshots::Snapshot;
+use crate::simulation::pt::time_rules::StopTimes;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::task::JoinHandle;
+use tonic::transport::{Channel, Endpoint};
+use tracing::{debug, info};
+
+/// Answers routing requests and streams the timetable messages to every router, see the module
+/// documentation.
+pub struct TimetableRoutingAdapter {
+    clients: RingIter<RoutingServiceClient<Channel>>,
+    /// The timetable connection of each router, in the order of `clients`.
+    timetables: Vec<TimetableConnection>,
+    /// The number of each departure in the base timetable, by `DepartureIndex`; set by the
+    /// `Base` message.
+    departure_numbers: Option<Vec<u32>>,
+    shutdown_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+/// The timetable connection of one router.
+struct TimetableConnection {
+    /// For error messages.
+    address: String,
+    client: TimetableServiceClient<Channel>,
+    /// Opened with the first timetable message.
+    stream: Option<TimetableStream>,
+}
+
+/// The open `UpdateTimetable` call to one router.
+struct TimetableStream {
+    sender: UnboundedSender<TimetableUpdate>,
+    /// Ends when the router has answered the call, which it does after the sender is dropped.
+    task: JoinHandle<()>,
+}
+
+/// Returns a function for [`timetable_snapshots`](crate::simulation::pt::snapshot_thread::timetable_snapshots)
+/// as its output, which hands the messages to the routing adapter behind `sender`.
+pub fn send_timetable_fn(
+    sender: tokio::sync::mpsc::Sender<RoutingAdapterMessage>,
+) -> impl FnMut(TimetableMessage) + Send + 'static {
+    move |message| {
+        if sender
+            .blocking_send(RoutingAdapterMessage::Timetable(message))
+            .is_err()
+        {
+            // After the adapter has ended, nobody needs the timetable, so the last deltas of a
+            // run may be missing.
+            debug!("The routing adapter has ended, dropping a timetable message");
+        }
+    }
+}
+
+/// Factory for [`TimetableRoutingAdapter`]. Connects to the routing service at the given IP addresses.
+pub struct TimetableRoutingAdapterFactory {
+    ip: Vec<String>,
+    config: Arc<Config>,
+    shutdown_handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+impl TimetableRoutingAdapterFactory {
+    pub fn new(
+        ip: Vec<impl Into<String>>,
+        config: Arc<Config>,
+        shutdown_handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    ) -> Self {
+        Self {
+            ip: ip.into_iter().map(|s| s.into()).collect(),
+            config,
+            shutdown_handles,
+        }
+    }
+}
+
+impl RequestAdapterFactory<RoutingAdapterMessage> for TimetableRoutingAdapterFactory {
+    async fn build(self) -> impl RequestAdapter<RoutingAdapterMessage> {
+        let mut clients = Vec::new();
+        let mut timetables = Vec::new();
+        for ip in self.ip {
+            info!("Connecting to routing service at {}", ip);
+            let start = std::time::Instant::now();
+            let channel;
+            loop {
+                let connected = match Endpoint::from_shared(ip.clone()) {
+                    Ok(endpoint) => endpoint.connect().await,
+                    Err(e) => panic!("Invalid address of the routing service {}: {}", ip, e),
+                };
+                match connected {
+                    Ok(c) => {
+                        channel = c;
+                        break;
+                    }
+                    Err(e) => {
+                        if start.elapsed().as_secs()
+                            >= self.config.computational_setup().retry_time_seconds
+                        {
+                            panic!(
+                                "Failed to connect to routing service at {} after configured retry maximum: {}",
+                                ip, e
+                            );
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                }
+            }
+            clients.push(RoutingServiceClient::new(channel.clone()));
+            timetables.push(TimetableConnection {
+                address: ip,
+                client: TimetableServiceClient::new(channel),
+                stream: None,
+            });
+        }
+        TimetableRoutingAdapter::new(clients, timetables, self.shutdown_handles)
+    }
+}
+
+impl RequestAdapter<RoutingAdapterMessage> for TimetableRoutingAdapter {
+    fn on_request(&mut self, message: RoutingAdapterMessage) {
+        let internal_req = match message {
+            RoutingAdapterMessage::Request(req) => req,
+            RoutingAdapterMessage::Timetable(message) => {
+                self.send_timetables(message);
+                return;
+            }
+        };
+        let mut client = self.clients.next_cloned();
+
+        // spawn an async task for each request
+        tokio::spawn(async move {
+            let request = Request::from(internal_req.payload);
+
+            let response = client
+                .get_route(request)
+                .await
+                .expect("Error while calling routing service");
+
+            let internal_res = InternalRoutingResponse::from(response.into_inner());
+
+            let _ = internal_req.response_tx.send(internal_res);
+        });
+    }
+
+    fn on_shutdown(&mut self) {
+        for (client, timetable) in (&mut self.clients).into_iter().zip(&mut self.timetables) {
+            let mut c = client.clone();
+            let stream = timetable.stream.take();
+            let address = timetable.address.clone();
+            let handle = tokio::spawn(async move {
+                // The router gets the whole stream before it is shut down.
+                if let Some(TimetableStream { sender, task }) = stream {
+                    drop(sender);
+                    task.await.unwrap_or_else(|e| {
+                        panic!("The timetable stream to the router {address} failed: {e}")
+                    });
+                }
+                c.shutdown(())
+                    .await
+                    .expect("Error while shutting down routing service");
+            });
+            self.shutdown_handles.lock().unwrap().push(handle);
+        }
+    }
+}
+
+impl TimetableRoutingAdapter {
+    fn new(
+        clients: Vec<RoutingServiceClient<Channel>>,
+        timetables: Vec<TimetableConnection>,
+        shutdown_handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    ) -> Self {
+        Self {
+            clients: RingIter::new(clients),
+            timetables,
+            departure_numbers: None,
+            shutdown_handles,
+        }
+    }
+
+    /// Sends the message to all routers, over streams that are opened with the first message.
+    fn send_timetables(&mut self, message: TimetableMessage) {
+        let updates = convert_timetable_updates(message, &mut self.departure_numbers);
+        for router in &mut self.timetables {
+            let stream = router.stream.get_or_insert_with(|| {
+                let (sender, receiver) = unbounded_channel();
+                let updates = futures::stream::unfold(receiver, |mut receiver| async move {
+                    receiver.recv().await.map(|update| (update, receiver))
+                });
+                let mut client = router.client.clone();
+                let address = router.address.clone();
+                let task = tokio::spawn(async move {
+                    client.update_timetable(updates).await.unwrap_or_else(|e| {
+                        panic!("The timetable stream to the router {address} failed: {e}")
+                    });
+                });
+                TimetableStream { sender, task }
+            });
+            for update in &updates {
+                // If the call has ended, its task has panicked and the shutdown reports it.
+                let _ = stream.sender.send(update.clone());
+            }
+        }
+    }
+}
+
+/// Converts a message into the updates of the timetable stream. `departure_numbers` holds the
+/// number of each departure (by `DepartureIndex`) once the base timetable is known.
+fn convert_timetable_updates(
+    message: TimetableMessage,
+    departure_numbers: &mut Option<Vec<u32>>,
+) -> Vec<TimetableUpdate> {
+    let update = |update| TimetableUpdate {
+        update: Some(update),
+    };
+    match message {
+        TimetableMessage::Base(base) => {
+            let (numbers, routes) = convert_base_routes(base);
+            *departure_numbers = Some(numbers);
+            routes
+                .into_iter()
+                .map(|route| update(Update::BaseRoute(route)))
+                .collect()
+        }
+        TimetableMessage::IterationStart(iteration) => {
+            vec![update(Update::IterationStart(IterationStart { iteration }))]
+        }
+        TimetableMessage::Delta {
+            iteration,
+            snapshot,
+        } => {
+            let numbers = departure_numbers
+                .as_ref()
+                .expect("A timetable delta arrived before the base timetable.");
+            vec![update(Update::Delta(convert_delta(
+                iteration, snapshot, numbers,
+            )))]
+        }
+    }
+}
+
+/// The `BaseRoute`s of the base timetable and the number of each departure by its
+/// `DepartureIndex`: the departures are numbered in the order of the routes that are sent.
+fn convert_base_routes(base: BaseTimetable) -> (Vec<u32>, Vec<BaseRoute>) {
+    let mut numbers = Vec::new();
+    let mut next = 0u32;
+    let routes = base
+        .routes
+        .into_iter()
+        .map(|route| BaseRoute {
+            transit_line_id: route.line.external().to_string(),
+            transit_route_id: route.route.external().to_string(),
+            stop_facility_ids: route
+                .stops
+                .iter()
+                .map(|stop| stop.external().to_string())
+                .collect(),
+            departures: route
+                .departures
+                .into_iter()
+                .map(|departure| {
+                    let index = departure.index.index();
+                    if numbers.len() <= index {
+                        numbers.resize(index + 1, 0);
+                    }
+                    numbers[index] = next;
+                    next += 1;
+                    let (arrival_times_ns, departure_times_ns) = times_in_ns(&departure.times);
+                    BaseDeparture {
+                        departure_id: departure.id.external().to_string(),
+                        arrival_times_ns,
+                        departure_times_ns,
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    (numbers, routes)
+}
+
+fn convert_delta(iteration: u32, snapshot: Snapshot, numbers: &[u32]) -> TimetableDelta {
+    TimetableDelta {
+        iteration,
+        snapshot_id: snapshot.id,
+        // No request names a version yet, so no older version is needed.
+        oldest_needed_snapshot_id: snapshot.id,
+        trips: snapshot
+            .changes
+            .into_iter()
+            .map(|(departure, change)| {
+                let (arrival_times_ns, departure_times_ns) = times_in_ns(&change.times);
+                TripUpdate {
+                    departure: numbers[departure.index()],
+                    from_stop: change.from_stop.index() as u32,
+                    arrival_times_ns,
+                    departure_times_ns,
+                }
+            })
+            .collect(),
+    }
+}
+
+fn times_in_ns(times: &[StopTimes]) -> (Vec<u64>, Vec<u64>) {
+    (
+        times.iter().map(|t| t.arrival.as_nanos()).collect(),
+        times.iter().map(|t| t.departure.as_nanos()).collect(),
+    )
+}

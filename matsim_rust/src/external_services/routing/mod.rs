@@ -15,6 +15,8 @@ use tokio::task::JoinHandle;
 use tracing::info;
 use uuid::Uuid;
 
+pub mod timetable_adapter;
+
 pub struct RoutingServiceAdapter {
     clients: RingIter<RoutingServiceClient<tonic::transport::Channel>>,
     shutdown_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,

@@ -14,5 +14,7 @@ mod phases;
 mod pt;
 #[path = "simulation/pt_delays.rs"]
 mod pt_delays;
+#[path = "simulation/recording_router.rs"]
+mod recording_router;
 #[path = "simulation/three_links.rs"]
 mod three_links;

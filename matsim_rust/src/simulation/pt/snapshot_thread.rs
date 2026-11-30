@@ -4,11 +4,16 @@ use crate::simulation::events::{
     EventsManager, VehicleArrivesAtFacilityEvent, VehicleDepartsAtFacilityEvent,
 };
 use crate::simulation::framework_events::{ControllerEvent, MobsimEvent, MobsimEventsManager};
+use crate::simulation::id::Id;
 use crate::simulation::logging::init_std_out_logging_thread_local;
-use crate::simulation::pt::forecast::{StopEventKind, StopObservation};
+use crate::simulation::pt::forecast::{ScheduleForecast, StopEventKind, StopObservation};
 use crate::simulation::pt::schedule::TransitSimSchedule;
 use crate::simulation::pt::snapshots::{Snapshot, SnapshotService, TransitStopEvent};
+use crate::simulation::pt::time_rules::StopTimes;
 use crate::simulation::scenario::ControllerScenario;
+use crate::simulation::scenario::transit::{
+    DepartureIndex, TransitDeparture, TransitLine, TransitRoute, TransitStopFacility,
+};
 use crate::simulation::time::SimTime;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -41,10 +46,43 @@ pub enum SnapshotInput {
     Report(PartitionReportMessage),
 }
 
-/// What the snapshot thread sends. Snapshot 0 is not sent, since it can be computed from the
-/// schedule.
+/// Snapshot 0: the forecast of all departures before anything is observed, the same in every
+/// iteration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BaseTimetable {
+    /// All routes of the schedule in the order of their `RouteIndex`, also those without
+    /// departures.
+    pub routes: Vec<BaseRouteTimes>,
+}
+
+/// The base times of one route.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BaseRouteTimes {
+    pub line: Id<TransitLine>,
+    pub route: Id<TransitRoute>,
+    /// The facilities of the stops in the order of the route.
+    pub stops: Vec<Id<TransitStopFacility>>,
+    /// The departures of the route in the order of their sequence: in this order, no departure
+    /// arrives at or leaves a stop earlier than the one before it.
+    pub departures: Vec<BaseDepartureTimes>,
+}
+
+/// The base times of one departure.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BaseDepartureTimes {
+    /// The index of the departure, which the changes of the snapshots refer to.
+    pub index: DepartureIndex,
+    pub id: Id<TransitDeparture>,
+    /// One entry per stop of the route.
+    pub times: Vec<StopTimes>,
+}
+
+/// What the snapshot thread sends: snapshot 0 once when it starts, then for every iteration an
+/// `IterationStart` and the deltas of its snapshots.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TimetableMessage {
+    /// Snapshot 0, sent once before any other message.
+    Base(BaseTimetable),
     /// A new iteration starts; the receiver resets to snapshot 0.
     IterationStart(u32),
     /// The changes that snapshot `snapshot.id` of `iteration` brings.
@@ -176,7 +214,34 @@ struct Iteration {
     statistics: Statistics,
 }
 
-/// Starts the snapshot thread.
+/// Snapshot 0 of `schedule`.
+fn base_timetable(schedule: &TransitSimSchedule, ticks_per_second: u32) -> BaseTimetable {
+    let transit = schedule.schedule();
+    let forecast = ScheduleForecast::new(schedule, ticks_per_second);
+    let routes = transit
+        .indexed_routes()
+        .map(|(route_index, route)| {
+            let mut departures: Vec<_> = transit.indexed_departures_of(route_index).collect();
+            departures.sort_by_key(|(index, _)| schedule.sequence(*index));
+            BaseRouteTimes {
+                line: route.line.clone(),
+                route: route.id.clone(),
+                stops: route.stop_facilities.clone(),
+                departures: departures
+                    .into_iter()
+                    .map(|(index, departure)| BaseDepartureTimes {
+                        index,
+                        id: departure.id.clone(),
+                        times: forecast.times(index).to_vec(),
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    BaseTimetable { routes }
+}
+
+/// Starts the snapshot thread, which sends snapshot 0 to `output` first.
 ///
 /// `output` receives the messages in order. The thread ends when all senders of the returned
 /// channel are dropped.
@@ -185,13 +250,17 @@ fn spawn_snapshot_thread(
     ticks_per_second: u32,
     interval: Duration,
     num_parts: u32,
-    mut output: impl FnMut(TimetableMessage) + Send + 'static,
+    mut send_timetable_fn: impl FnMut(TimetableMessage) + Send + 'static,
 ) -> (Sender<SnapshotInput>, JoinHandle<()>) {
     let (sender, receiver) = mpsc::channel();
     let handle = thread::Builder::new()
         .name("snapshots".into())
         .spawn(move || {
             let _guard = init_std_out_logging_thread_local();
+            send_timetable_fn(TimetableMessage::Base(base_timetable(
+                &schedule,
+                ticks_per_second,
+            )));
             let mut current: Option<Iteration> = None;
             while let Ok(input) = receiver.recv() {
                 match input {
@@ -213,13 +282,13 @@ fn spawn_snapshot_thread(
                             pending: BTreeMap::new(),
                             statistics: Statistics::default(),
                         });
-                        output(TimetableMessage::IterationStart(id));
+                        send_timetable_fn(TimetableMessage::IterationStart(id));
                     }
                     SnapshotInput::Report(report) => {
                         let iteration = current
                             .as_mut()
                             .expect("A partition reported before an iteration started.");
-                        iteration.add(report, num_parts, &mut output);
+                        iteration.add(report, num_parts, &mut send_timetable_fn);
                     }
                 }
             }
@@ -263,12 +332,13 @@ impl SnapshotThread {
 }
 
 /// An extension for [`ControllerBuilder::extension`] that takes a snapshot of the transit
-/// forecast every `interval` of simulated time and hands [`TimetableMessage`]s to `output`: an
-/// `IterationStart` before each mobsim, then the changes of each snapshot. Requires schedule-based
+/// forecast every `interval` of simulated time and hands [`TimetableMessage`]s to `output`:
+/// snapshot 0 once when the thread starts, then an `IterationStart` before each mobsim and the
+/// changes of each snapshot. Requires schedule-based
 /// transit; the extension panics otherwise. The thread starts when the controller is built.
 pub fn timetable_snapshots(
     interval: Duration,
-    output: impl FnMut(TimetableMessage) + Send + 'static,
+    send_timetable_fn: impl FnMut(TimetableMessage) + Send + 'static,
 ) -> (
     impl FnOnce(&ControllerScenario) -> Extension + 'static,
     SnapshotThread,
@@ -292,7 +362,7 @@ pub fn timetable_snapshots(
             config.qsim().ticks_per_second,
             interval,
             num_parts,
-            output,
+            send_timetable_fn,
         );
         *slot.lock().unwrap() = Some(handle);
 
@@ -333,7 +403,7 @@ impl Iteration {
         &mut self,
         report: PartitionReportMessage,
         num_parts: u32,
-        output: &mut impl FnMut(TimetableMessage),
+        send_timetable_fn: &mut impl FnMut(TimetableMessage),
     ) {
         assert_eq!(
             self.id, report.iteration,
@@ -385,7 +455,7 @@ impl Iteration {
             statistics.max = statistics.max.max(elapsed);
 
             self.next_id += 1;
-            output(TimetableMessage::Delta {
+            send_timetable_fn(TimetableMessage::Delta {
                 iteration: self.id,
                 snapshot,
             });
