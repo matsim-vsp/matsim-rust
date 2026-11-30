@@ -204,7 +204,7 @@ impl EndTime for AsleepSimulationAgent {
 mod tests {
     use crate::external_services::ExternalServiceType;
     use crate::external_services::routing::{
-        InternalRoutingRequest, InternalRoutingRequestPayloadBuilder, InternalRoutingResponse,
+        InternalRoutingRequestPayloadBuilder, InternalRoutingResponse, RoutingAdapterMessage,
     };
     use crate::simulation::Identifiable;
     use crate::simulation::agents::SimulationAgentLogic;
@@ -607,10 +607,10 @@ mod tests {
         scenario_core: ScenarioCore,
     ) -> (
         ThreadLocalComputationalEnvironment,
-        Receiver<InternalRoutingRequest>,
+        Receiver<RoutingAdapterMessage>,
     ) {
         let mut map: HashMap<ExternalServiceType, RequestSender> = HashMap::new();
-        let (send, recv) = tokio::sync::mpsc::channel::<InternalRoutingRequest>(11);
+        let (send, recv) = tokio::sync::mpsc::channel::<RoutingAdapterMessage>(11);
         map.insert(
             ExternalServiceType::Routing("mode".to_string()),
             Arc::new(send).into(),
@@ -629,12 +629,15 @@ mod tests {
     /// Answers one routing request after checking that it starts and ends at the given links and
     /// coordinates. A second request fails the test.
     fn run_test_thread(
-        mut recv: Receiver<InternalRoutingRequest>,
+        mut recv: Receiver<RoutingAdapterMessage>,
         from: (&'static str, Coordinate),
         to: (&'static str, Coordinate),
     ) -> JoinHandle<()> {
         std::thread::spawn(move || {
-            let request = recv.blocking_recv();
+            let request = recv.blocking_recv().map(|message| match message {
+                RoutingAdapterMessage::Request(request) => request,
+                RoutingAdapterMessage::Timetable(_) => panic!("unexpected timetable message"),
+            });
             assert!(request.is_some());
 
             let payload = InternalRoutingRequestPayloadBuilder::default()

@@ -1,6 +1,6 @@
 use macros::deterministic_id_test;
 use matsim_rust::external_services::routing::{
-    InternalRoutingRequest, InternalRoutingRequestPayload, InternalRoutingResponse,
+    InternalRoutingRequestPayload, InternalRoutingResponse, RoutingAdapterMessage,
 };
 use matsim_rust::external_services::{
     AdapterHandle, AdapterHandleBuilder, AsyncExecutor, ExternalServiceType, RequestAdapter,
@@ -266,8 +266,8 @@ fn equil_adaptive_planning_two_parts_matches_expected_events() {
 #[derive(Default)]
 struct MockRoutingAdapterFactory {}
 
-impl RequestAdapterFactory<InternalRoutingRequest> for MockRoutingAdapterFactory {
-    async fn build(self) -> impl RequestAdapter<InternalRoutingRequest> {
+impl RequestAdapterFactory<RoutingAdapterMessage> for MockRoutingAdapterFactory {
+    async fn build(self) -> impl RequestAdapter<RoutingAdapterMessage> {
         MockRoutingAdapter::default()
     }
 }
@@ -277,8 +277,11 @@ struct MockRoutingAdapter {
     requests: Vec<InternalRoutingRequestPayload>,
 }
 
-impl RequestAdapter<InternalRoutingRequest> for MockRoutingAdapter {
-    fn on_request(&mut self, req: InternalRoutingRequest) {
+impl RequestAdapter<RoutingAdapterMessage> for MockRoutingAdapter {
+    fn on_request(&mut self, message: RoutingAdapterMessage) {
+        let RoutingAdapterMessage::Request(req) = message else {
+            return;
+        };
         self.requests.push(req.payload);
         req.response_tx
             .send(InternalRoutingResponse::default())

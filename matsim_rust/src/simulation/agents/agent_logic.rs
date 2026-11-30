@@ -1,6 +1,7 @@
 use crate::external_services::ExternalServiceType;
 use crate::external_services::routing::{
     InternalRoutingRequest, InternalRoutingRequestPayloadBuilder, InternalRoutingResponse,
+    RoutingAdapterMessage,
 };
 use crate::simulation::Identifiable;
 use crate::simulation::agents::SimulationAgentLogic;
@@ -543,10 +544,10 @@ impl AdaptivePlanBasedSimulationLogic {
         };
 
         comp_env
-            .get_service::<Sender<InternalRoutingRequest>>(ExternalServiceType::Routing(mode.clone()))
+            .get_service::<Sender<RoutingAdapterMessage>>(ExternalServiceType::Routing(mode.clone()))
             .unwrap_or_else(|| panic!("There is not service registered for routing of mode {} and agent id {}. Please make sure that you have started a corresponding thread. Next leg {:?}", mode, self.delegate.id(), self.delegate.next_leg()))
-            .blocking_send(request)
-            .expect("InternalRoutingRequest channel closed unexpectedly");
+            .blocking_send(RoutingAdapterMessage::Request(request))
+            .expect("Routing adapter channel closed unexpectedly");
 
         self.route_receiver = Some(recv);
     }
