@@ -1,7 +1,8 @@
 //! The time rules of transit drivers: when a vehicle arrives at a stop and departs from it, given
 //! its schedule and when it left the previous stop. The
 //! [`PlannedDriver`](super::driver::PlannedDriver) follows them. A forecast of the stop times can
-//! use the same functions, so that it matches the execution when nothing unforeseen happens.
+//! use the same functions, so that it follows the execution as closely as these rules describe
+//! it; like other forecasts, it is not guaranteed to be exact.
 //!
 //! The transit engine adds rules of its own, e.g. that the vehicles of a route do not overtake
 //! each other. They are not part of this module.

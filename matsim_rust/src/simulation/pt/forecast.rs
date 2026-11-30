@@ -1,7 +1,7 @@
 //! The forecast of the stop times of one departure, from its schedule and the arrivals and
 //! departures observed so far. It uses the same rules as the drivers
-//! ([`time_rules`](super::time_rules)), so that it matches the execution when nothing unforeseen
-//! happens.
+//! ([`time_rules`](super::time_rules)), so that it follows the execution as closely as these rules
+//! describe it; like other forecasts, it is not guaranteed to be exact.
 //!
 //! The forecast knows only observed events, never the delays that a driver may have drawn
 //! beforehand. The next event that is not observed yet lies at the bound of the snapshot at the
