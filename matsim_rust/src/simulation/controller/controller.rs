@@ -66,6 +66,14 @@ pub struct Controller {
     scoring_function: Option<Box<dyn PlanScorer>>,
 }
 
+/// Registrations that an extension adds to the controller once the scenario is prepared, see
+/// [`ControllerBuilder::extension`].
+#[derive(Default)]
+pub struct Extension {
+    pub worker_listeners: HashMap<u32, Vec<Box<WorkerListenerRegisterFunction>>>,
+    pub controller_listeners: Vec<Box<ControllerListenerRegisterFn>>,
+}
+
 pub struct ControllerBuilder {
     scenario: Scenario,
     agent_sources: Vec<DynAgentSource>,
@@ -78,6 +86,7 @@ pub struct ControllerBuilder {
     /// Network mode -> mode whose observed travel times its router uses, see
     /// [`ControllerBuilder::travel_time_mode`].
     travel_time_modes: HashMap<String, String>,
+    extensions: Vec<Box<dyn FnOnce(&ControllerScenario) -> Extension>>,
 }
 
 impl ControllerBuilder {
@@ -92,6 +101,7 @@ impl ControllerBuilder {
             adapter_handles: Vec::new(),
             scoring_function: None,
             travel_time_modes: HashMap::new(),
+            extensions: Vec::new(),
         }
     }
 
@@ -127,6 +137,19 @@ impl ControllerBuilder {
         );
         let scenario: ControllerScenario = self.scenario.into();
         let config = scenario.core.config.clone();
+
+        for extension in mem::take(&mut self.extensions) {
+            let extension = extension(&scenario);
+            for (rank, listeners) in extension.worker_listeners {
+                self.worker_listener_register_fn
+                    .entry(rank)
+                    .or_default()
+                    .extend(listeners);
+            }
+            for register_fn in extension.controller_listeners {
+                register_fn(&mut controller_event_manager);
+            }
+        }
 
         // Without scoring, no backpacking engines are registered and no experienced plans are collected.
         let experienced_plans = if config.scoring().mode == ScoringMode::Enabled {
@@ -203,6 +226,16 @@ impl ControllerBuilder {
             experienced_plan_collection: experienced_plans,
             scoring_function: self.scoring_function,
         })
+    }
+
+    /// Adds an extension. It is called in [`ControllerBuilder::build`], after the scenario is
+    /// prepared, and its registrations are added to the others. Can be called several times.
+    pub fn extension(
+        mut self,
+        extension: impl FnOnce(&ControllerScenario) -> Extension + 'static,
+    ) -> Self {
+        self.extensions.push(Box::new(extension));
+        self
     }
 
     pub fn controller_event_register_fn(

@@ -498,19 +498,21 @@ impl TransitEngine {
         }
     }
 
-    /// The latest departure time of the vehicles of the same route that halt at the stop and
-    /// depart before `vehicle`, if any halts there. Since a vehicle arrives only after its
-    /// predecessors, any predecessor that does not halt there anymore has left.
+    /// The latest departure time of the vehicles that halt at the stop and depart before
+    /// `vehicle`, if any halts there. These are the vehicles at the same stop of their route
+    /// (route and position) with a smaller sequence. A vehicle of the same route at another
+    /// position, which may serve the same facility, is not a predecessor. Since a vehicle arrives
+    /// only after its predecessors, any predecessor that does not halt there anymore has left.
     fn predecessor_departure(
         halting_vehicles: &[HaltingVehicle],
         vehicle: &TransitVehicle,
     ) -> Option<SimTime> {
-        let (route, _) = vehicle.driver().route_stop();
+        let route_stop = vehicle.driver().route_stop();
         let sequence = vehicle.driver().sequence();
         halting_vehicles
             .iter()
             .map(|halting| halting.vehicle.driver())
-            .filter(|driver| driver.route_stop().0 == route && driver.sequence() < sequence)
+            .filter(|driver| driver.route_stop() == route_stop && driver.sequence() < sequence)
             .map(|driver| driver.next_time())
             .max()
     }

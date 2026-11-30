@@ -353,6 +353,14 @@ impl TransitSchedule {
         &self.routes
     }
 
+    /// All routes with their indices, in the order of the indices.
+    pub fn indexed_routes(&self) -> impl Iterator<Item = (RouteIndex, &TransitRoute)> {
+        self.routes
+            .iter()
+            .enumerate()
+            .map(|(index, route)| (RouteIndex::new(index), route))
+    }
+
     pub fn routes_of(&self, line: &TransitLine) -> &[TransitRoute] {
         &self.routes[line.routes.clone()]
     }
@@ -453,6 +461,15 @@ impl TransitSchedule {
             .iter()
             .enumerate()
             .map(|(index, departure)| (DepartureIndex::new(index), departure))
+    }
+
+    /// The departures of the route with their indices, in the order of the indices.
+    pub fn indexed_departures_of(
+        &self,
+        route: RouteIndex,
+    ) -> impl Iterator<Item = (DepartureIndex, &TransitDeparture)> {
+        let range = self.route(route).departures.clone();
+        range.map(|index| (DepartureIndex::new(index), &self.departures[index]))
     }
 
     pub fn minimal_transfer_times(&self) -> &Vec<MinimalTransferTime> {
