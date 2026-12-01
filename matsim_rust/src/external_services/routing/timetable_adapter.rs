@@ -10,8 +10,8 @@ use crate::generated::routing::routing_service_client::RoutingServiceClient;
 use crate::generated::routing::timetable_service_client::TimetableServiceClient;
 use crate::generated::routing::timetable_update::Update;
 use crate::generated::routing::{
-    BaseDeparture, BaseRoute, IterationStart, Request, TimetableDelta, TimetableUpdate,
-    TimetableVersion, TripUpdate,
+    BaseDeparture, BaseRoute, IterationStart, Request, SnapshotVersion, TimetableDelta,
+    TimetableUpdate, TripUpdate,
 };
 use crate::simulation::config::Config;
 use crate::simulation::data_structures::RingIter;
@@ -167,7 +167,7 @@ impl RequestAdapter<RoutingAdapterMessage> for TimetableRoutingAdapter {
         let mut client = self.clients.next_cloned();
 
         // Once the snapshot stream runs, the request names the version it needs.
-        let version = self.iteration.map(|iteration| TimetableVersion {
+        let version = self.iteration.map(|iteration| SnapshotVersion {
             iteration,
             snapshot_id: snapshot_id(
                 internal_req.payload.departure_time,
@@ -176,7 +176,7 @@ impl RequestAdapter<RoutingAdapterMessage> for TimetableRoutingAdapter {
             ),
         });
         let mut request = Request::from(internal_req.payload);
-        request.timetable_version = version;
+        request.snapshot_version = version;
 
         // spawn an async task for each request
         tokio::spawn(async move {
@@ -185,10 +185,10 @@ impl RequestAdapter<RoutingAdapterMessage> for TimetableRoutingAdapter {
             let failure = match result {
                 Ok(response) => {
                     let response = response.into_inner();
-                    if version.is_some() && response.timetable_version != version {
+                    if version.is_some() && response.snapshot_version != version {
                         format!(
                             "requested the version {:?}, got {:?}",
-                            version, response.timetable_version
+                            version, response.snapshot_version
                         )
                     } else {
                         let internal_res = InternalRoutingResponse::from(response);

@@ -395,12 +395,12 @@ fn versioned_requests_reach_the_router() {
         );
         assert_eq!(
             expected[i].1,
-            request.timetable_version.as_ref().map(|(i, _)| *i).unwrap(),
+            request.snapshot_version.as_ref().map(|(i, _)| *i).unwrap(),
             "Request {i} has wrong iteration."
         );
         assert_eq!(
             expected[i].2,
-            request.timetable_version.as_ref().map(|(_, v)| *v).unwrap(),
+            request.snapshot_version.as_ref().map(|(_, v)| *v).unwrap(),
             "Request {i} has wrong snapshot id."
         );
     }

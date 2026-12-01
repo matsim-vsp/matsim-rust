@@ -22,7 +22,7 @@ pub struct RecordedRequest {
     pub person_id: String,
     pub departure_time_ns: u64,
     /// The version of the timetable that the request names, if any, as (iteration, snapshot id).
-    pub timetable_version: Option<(u32, u32)>,
+    pub snapshot_version: Option<(u32, u32)>,
 }
 
 /// A router for tests that records the timetable stream and the requests instead of routing. It
@@ -86,11 +86,11 @@ impl RoutingService for RecordingRouter {
         request: tonic::Request<Request>,
     ) -> Result<tonic::Response<Response>, Status> {
         let request = request.into_inner();
-        let version = request.timetable_version;
+        let version = request.snapshot_version;
         self.requests.lock().unwrap().push(RecordedRequest {
             person_id: request.person_id.clone(),
             departure_time_ns: request.departure_time_ns,
-            timetable_version: version.map(|v| (v.iteration, v.snapshot_id)),
+            snapshot_version: version.map(|v| (v.iteration, v.snapshot_id)),
         });
         if let Some(version) = version {
             let mut known = self.known.subscribe();
@@ -113,7 +113,7 @@ impl RoutingService for RecordingRouter {
         }
         Ok(tonic::Response::new(Response {
             request_id: request.request_id,
-            timetable_version: version,
+            snapshot_version: version,
             ..Default::default()
         }))
     }

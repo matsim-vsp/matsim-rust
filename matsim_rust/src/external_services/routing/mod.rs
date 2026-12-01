@@ -94,7 +94,7 @@ impl From<InternalRoutingRequestPayload> for Request {
             now_ns: req.now.as_nanos(),
             request_id: req.uuid.as_bytes().to_vec(),
             // Without a version, the router routes on the schedule.
-            timetable_version: None,
+            snapshot_version: None,
         }
     }
 }
