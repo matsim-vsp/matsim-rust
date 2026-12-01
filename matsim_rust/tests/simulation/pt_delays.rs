@@ -17,17 +17,24 @@ use macros::deterministic_id_test;
 use matsim_rust::external_services::routing::timetable_adapter::{
     TimetableRoutingAdapterFactory, send_timetable_fn,
 };
-use matsim_rust::external_services::{AdapterHandleBuilder, AsyncExecutor};
+use matsim_rust::external_services::{AdapterHandleBuilder, AsyncExecutor, ExternalServiceType};
 use matsim_rust::generated::routing::timetable_update::Update;
 use matsim_rust::simulation::config::{CommandLineArgs, Config, PartitionMethod};
+use matsim_rust::simulation::controller::ExternalServices;
 use matsim_rust::simulation::controller::controller::ControllerBuilder;
 use matsim_rust::simulation::events::utils::compare_event_folder;
 use matsim_rust::simulation::id::Id;
+use matsim_rust::simulation::population::agent_source::PreplanningHorizonAgentSource;
 use matsim_rust::simulation::pt::snapshot_thread::timetable_snapshots;
 use matsim_rust::simulation::pt::stop_delays::{STOP_DELAYS_ATTRIBUTE, StopDelayDriverAgentSource};
 use matsim_rust::simulation::scenario::Scenario;
 use matsim_rust::simulation::scenario::network::{Network, Node};
+use matsim_rust::simulation::scenario::population::PREPLANNING_HORIZON;
 use matsim_rust::simulation::scenario::transit::TransitDeparture;
+use matsim_rust::simulation::scenario::trip_structure_utils::{
+    get_trip_spans_default, identify_main_mode,
+};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
@@ -183,7 +190,7 @@ fn pt_delays_local_0800_late_before_center() {
 /// changes name `local_0800`.
 #[deterministic_id_test(matsim_rust)]
 fn timetable_updates_reach_the_router() {
-    let (address, updates) = RecordingRouter::start();
+    let (address, updates, _) = RecordingRouter::start();
 
     let mut config = Config::from_args(CommandLineArgs::new_with_path(
         "./assets/pt_delays/pt_delays_config.yml",
@@ -278,6 +285,138 @@ fn timetable_updates_reach_the_router() {
         local_0800_changed |= delta.trips.iter().any(|t| t.departure == local_0800);
     }
     assert!(local_0800_changed, "No delta changes local_0800.");
+}
+
+/// The case `local_0800_late` with two partitions, a routing adapter that streams the snapshots
+/// and routes the pt trips with a preplanning horizon of 10 minutes, against a router that records
+/// the requests. Every request names the version of its departure time minus the information
+/// delay, and never one that the router had already dropped.
+#[deterministic_id_test(matsim_rust)]
+fn versioned_requests_reach_the_router() {
+    const INTERVAL: Duration = Duration::from_secs(60);
+    const INFORMATION_DELAY: Duration = Duration::from_secs(120);
+
+    let (address, _, requests) = RecordingRouter::start();
+
+    let mut config = Config::from_args(CommandLineArgs::new_with_path(
+        "./assets/pt_delays/pt_delays_config.yml",
+    ));
+    config.partitioning_mut().num_parts = 2;
+    config.partitioning_mut().method = PartitionMethod::None;
+    config.output_mut().output_dir =
+        PathBuf::from("./test_output/simulation/pt_delays_versioned_requests");
+    let config = Arc::new(config);
+
+    // One thread for each partition and one for the adapter, as in `local_qsim_routing`.
+    let barrier = Arc::new(Barrier::new(config.partitioning().num_parts as usize + 1));
+    let executor = AsyncExecutor::from_config(&config, barrier.clone());
+    let factory = TimetableRoutingAdapterFactory::new(
+        vec![address],
+        config.clone(),
+        executor.shutdown_handles(),
+        INTERVAL,
+        INFORMATION_DELAY,
+    );
+    let (router_handle, send, send_sd) = executor.spawn_thread("router", factory);
+    let adapters = vec![
+        AdapterHandleBuilder::default()
+            .shutdown_sender(send_sd)
+            .handle(router_handle)
+            .build()
+            .unwrap(),
+    ];
+    let mut services = ExternalServices::default();
+    services.insert(
+        ExternalServiceType::Routing("pt".into()),
+        send.clone().into(),
+    );
+
+    let mut scenario = Scenario::load(config);
+    put_hub_on_partition_1(&mut scenario.network);
+    set_delay(
+        &mut scenario,
+        &Delay {
+            departure: "local_0800",
+            delays: r#"[{"stopIndex":0,"departureDelayOffset":300}]"#,
+        },
+    );
+    let pt_persons = mark_pt_trips_with_horizon(&mut scenario, 600);
+    assert!(!pt_persons.is_empty(), "No person with a pt trip.");
+
+    let (extension, snapshots) = timetable_snapshots(INTERVAL, send_timetable_fn(send));
+    ControllerBuilder::default_with_scenario(scenario)
+        .agent_sources(vec![Arc::new(PreplanningHorizonAgentSource)])
+        .add_agent_source(StopDelayDriverAgentSource)
+        .extension(extension)
+        .external_services(services)
+        .global_barrier(barrier)
+        .adapter_handles(adapters)
+        .build()
+        .unwrap()
+        .run();
+    snapshots.join();
+
+    // Requests with the same departure time arrive in no fixed order (two partitions and the
+    // adapter run in their own threads), so compare them sorted.
+    let mut requests = requests.lock().unwrap().clone();
+    requests.sort_by(|a, b| {
+        (a.departure_time_ns, &a.person_id).cmp(&(b.departure_time_ns, &b.person_id))
+    });
+    println!("{} recorded requests:", requests.len());
+    for request in requests.iter() {
+        println!("{request:?}");
+    }
+    for person in &pt_persons {
+        assert!(
+            requests.iter().any(|r| &r.person_id == person),
+            "No request of {person}."
+        );
+    }
+
+    let expected = vec![
+        ("takes_later_but_faster_express", 0u32, 476u32),
+        ("transfers_with_two_minutes_at_hub", 0, 476),
+        ("waits_at_hub_after_just_missing_trunk", 0, 486),
+        ("starts_at_hub_after_trunk_departed", 0, 496),
+    ];
+
+    for (i, request) in requests.iter().enumerate() {
+        println!("Request {}: {request:?}", i);
+
+        assert_eq!(
+            expected[i].0, request.person_id,
+            "Request {i} has wrong person id."
+        );
+        assert_eq!(
+            expected[i].1,
+            request.timetable_version.as_ref().map(|(i, _)| *i).unwrap(),
+            "Request {i} has wrong iteration."
+        );
+        assert_eq!(
+            expected[i].2,
+            request.timetable_version.as_ref().map(|(_, v)| *v).unwrap(),
+            "Request {i} has wrong snapshot id."
+        );
+    }
+}
+
+/// Marks the origin activity of every pt trip of the selected plans with `PREPLANNING_HORIZON`
+/// (seconds). Returns the ids of the persons with such a trip.
+fn mark_pt_trips_with_horizon(scenario: &mut Scenario, horizon: u32) -> BTreeSet<String> {
+    let mut persons = BTreeSet::new();
+    for person in scenario.population.persons.values_mut() {
+        let id = person.id().external().to_string();
+        let plan = person.selected_plan_mut();
+        for span in get_trip_spans_default(&plan.elements) {
+            if identify_main_mode(span.trip_elements(&plan.elements)).is_some_and(|m| m == "pt") {
+                span.origin_mut(&mut plan.elements)
+                    .attributes
+                    .insert(PREPLANNING_HORIZON, horizon);
+                persons.insert(id.clone());
+            }
+        }
+    }
+    persons
 }
 
 /// Puts the node hub and the links into it on partition 1 and leaves everything else on partition 0

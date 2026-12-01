@@ -27,6 +27,7 @@ modules:
     overwrite_files: DeleteDirectoryIfExists
     output_dir: ./test_output/simulation/pt_delays
     write_events: File
+    compression_type: XmlZst
   routing:
     type: Routing
     mode: UsePlans

@@ -4,25 +4,53 @@ use matsim_rust::generated::routing::routing_service_server::{
 use matsim_rust::generated::routing::timetable_service_server::{
     TimetableService, TimetableServiceServer,
 };
+use matsim_rust::generated::routing::timetable_update::Update;
 use matsim_rust::generated::routing::{Request, Response, TimetableUpdate};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tonic::transport::Server;
 use tonic::{Status, Streaming};
 
-/// A router for tests that records the timetable stream instead of routing.
+/// How long a request waits for the timetable version it names before it fails.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A routing request that the [`RecordingRouter`] has received.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedRequest {
+    pub person_id: String,
+    pub departure_time_ns: u64,
+    /// The version of the timetable that the request names, if any, as (iteration, snapshot id).
+    pub timetable_version: Option<(u32, u32)>,
+}
+
+/// A router for tests that records the timetable stream and the requests instead of routing. It
+/// answers every request with an empty response, after the timetable version that the request
+/// names has arrived.
 pub struct RecordingRouter {
     updates: Arc<Mutex<Vec<TimetableUpdate>>>,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    /// The iteration of the last `IterationStart` and the highest snapshot id that has arrived in
+    /// it.
+    known: watch::Sender<Option<(u32, u32)>>,
 }
 
 impl RecordingRouter {
     /// Starts the router on a free port of 127.0.0.1, on a thread of its own that stays detached.
-    /// Returns its address (`http://127.0.0.1:<port>`) and the list of the updates that it has
-    /// received so far.
-    pub fn start() -> (String, Arc<Mutex<Vec<TimetableUpdate>>>) {
+    /// Returns its address (`http://127.0.0.1:<port>`), the list of the updates that it has
+    /// received so far and the list of the requests.
+    pub fn start() -> (
+        String,
+        Arc<Mutex<Vec<TimetableUpdate>>>,
+        Arc<Mutex<Vec<RecordedRequest>>>,
+    ) {
         let updates = Arc::new(Mutex::new(Vec::new()));
+        let requests = Arc::new(Mutex::new(Vec::new()));
         let router = Arc::new(RecordingRouter {
             updates: updates.clone(),
+            requests: requests.clone(),
+            known: watch::channel(None).0,
         });
         let (address_tx, address_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -47,7 +75,7 @@ impl RecordingRouter {
                     .unwrap();
             });
         });
-        (address_rx.recv().unwrap(), updates)
+        (address_rx.recv().unwrap(), updates, requests)
     }
 }
 
@@ -55,11 +83,39 @@ impl RecordingRouter {
 impl RoutingService for RecordingRouter {
     async fn get_route(
         &self,
-        _request: tonic::Request<Request>,
+        request: tonic::Request<Request>,
     ) -> Result<tonic::Response<Response>, Status> {
-        Err(Status::unimplemented(
-            "The recording router does not route.",
-        ))
+        let request = request.into_inner();
+        let version = request.timetable_version;
+        self.requests.lock().unwrap().push(RecordedRequest {
+            person_id: request.person_id.clone(),
+            departure_time_ns: request.departure_time_ns,
+            timetable_version: version.map(|v| (v.iteration, v.snapshot_id)),
+        });
+        if let Some(version) = version {
+            let mut known = self.known.subscribe();
+            let arrived = tokio::time::timeout(
+                VERSION_TIMEOUT,
+                known.wait_for(|known| {
+                    known.is_some_and(|(iteration, highest)| {
+                        iteration == version.iteration && version.snapshot_id <= highest
+                    })
+                }),
+            )
+            .await
+            .is_ok_and(|result| result.is_ok());
+            if !arrived {
+                return Err(Status::deadline_exceeded(format!(
+                    "The timetable version {version:?} of the request of {} did not arrive within {VERSION_TIMEOUT:?}.",
+                    request.person_id
+                )));
+            }
+        }
+        Ok(tonic::Response::new(Response {
+            request_id: request.request_id,
+            timetable_version: version,
+            ..Default::default()
+        }))
     }
 
     async fn shutdown(&self, _request: tonic::Request<()>) -> Result<tonic::Response<()>, Status> {
@@ -75,6 +131,16 @@ impl TimetableService for RecordingRouter {
     ) -> Result<tonic::Response<()>, Status> {
         let mut stream = request.into_inner();
         while let Some(update) = stream.message().await? {
+            match &update.update {
+                Some(Update::IterationStart(start)) => {
+                    self.known.send_replace(Some((start.iteration, 0)));
+                }
+                Some(Update::Delta(delta)) => {
+                    self.known
+                        .send_replace(Some((delta.iteration, delta.snapshot_id)));
+                }
+                _ => {}
+            }
             self.updates.lock().unwrap().push(update);
         }
         Ok(tonic::Response::new(()))
