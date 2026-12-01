@@ -93,7 +93,7 @@ fn main() {
 
     let (extension, snapshots) = timetable_snapshots(interval, send_timetable_fn(send));
     ControllerBuilder::default_with_scenario(scenario)
-        .agent_sources(vec![Arc::new(PreplanningHorizonAgentSource)])
+        .agent_sources(vec![Arc::new(PreplanningHorizonAgentSource::default())])
         .add_agent_source(StopDelayDriverAgentSource)
         .extension(extension)
         .external_services(services)

@@ -19,6 +19,7 @@ use matsim_rust::external_services::routing::timetable_adapter::{
 };
 use matsim_rust::external_services::{AdapterHandleBuilder, AsyncExecutor, ExternalServiceType};
 use matsim_rust::generated::routing::timetable_update::Update;
+use matsim_rust::simulation::agents::agent_logic::InVehicleRerouting;
 use matsim_rust::simulation::config::{CommandLineArgs, Config, PartitionMethod};
 use matsim_rust::simulation::controller::ExternalServices;
 use matsim_rust::simulation::controller::controller::ControllerBuilder;
@@ -29,12 +30,15 @@ use matsim_rust::simulation::pt::snapshot_thread::timetable_snapshots;
 use matsim_rust::simulation::pt::stop_delays::{STOP_DELAYS_ATTRIBUTE, StopDelayDriverAgentSource};
 use matsim_rust::simulation::scenario::Scenario;
 use matsim_rust::simulation::scenario::network::{Network, Node};
-use matsim_rust::simulation::scenario::population::PREPLANNING_HORIZON;
-use matsim_rust::simulation::scenario::transit::TransitDeparture;
+use matsim_rust::simulation::scenario::population::{
+    InternalPlanElement, InternalRoute, PREPLANNING_HORIZON,
+};
+use matsim_rust::simulation::scenario::transit::{TransitDeparture, TransitLine, TransitRoute};
 use matsim_rust::simulation::scenario::trip_structure_utils::{
     get_trip_spans_default, identify_main_mode,
 };
-use std::collections::BTreeSet;
+use matsim_rust::simulation::time::SimTime;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
@@ -345,7 +349,7 @@ fn versioned_requests_reach_the_router() {
 
     let (extension, snapshots) = timetable_snapshots(INTERVAL, send_timetable_fn(send));
     ControllerBuilder::default_with_scenario(scenario)
-        .agent_sources(vec![Arc::new(PreplanningHorizonAgentSource)])
+        .agent_sources(vec![Arc::new(PreplanningHorizonAgentSource::default())])
         .add_agent_source(StopDelayDriverAgentSource)
         .extension(extension)
         .external_services(services)
@@ -404,6 +408,129 @@ fn versioned_requests_reach_the_router() {
             "Request {i} has wrong snapshot id."
         );
     }
+}
+
+/// `feeder_0800` leaves village 3 minutes late, so `transfers_with_two_minutes_at_hub` will reach
+/// hub at 08:09, after `trunk_0808` left at 08:08. With an information delay of 2 minutes, the
+/// departure of `feeder_0800` from village at 08:03 is the last one at least that long before the
+/// arrival at hub (the next stop is hub, so it is the departure that decides). The passenger asks
+/// the router (which answers with `local_0800`, reaching center at 08:20) for the rest of its trip
+/// from hub at 08:09 and adopts the answer when it alights there. The other persons do not ask:
+/// their transfers are on time, or they have none.
+///
+/// Compared with the same delay without rerouting, only the events of this passenger after hub
+/// differ in `expected_events_in_vehicle_rerouting`: it enters `local_0800` at 08:10 instead of
+/// `trunk_0815` at 08:15 and leaves it at center at 08:20 instead of 08:21, so its arrival, the
+/// interaction and the walk at center and the start of work are 60 s earlier (08:20:00 to 08:20:02
+/// instead of 08:21:00 to 08:21:02). Its walk and its wait at hub are the same, since the answer
+/// starts with the same walk and interaction as the plan.
+#[deterministic_id_test(matsim_rust)]
+fn a_passenger_reroutes_in_the_vehicle_before_a_missed_transfer() {
+    const INTERVAL: Duration = Duration::from_secs(60);
+    const INFORMATION_DELAY: Duration = Duration::from_secs(120);
+    const PASSENGER: &str = "transfers_with_two_minutes_at_hub";
+
+    for parts in [1, 2] {
+        let mut config = Config::from_args(CommandLineArgs::new_with_path(
+            "./assets/pt_delays/pt_delays_config.yml",
+        ));
+        if parts == 2 {
+            config.partitioning_mut().num_parts = 2;
+            config.partitioning_mut().method = PartitionMethod::None;
+        }
+        let output_dir = PathBuf::from(format!(
+            "./test_output/simulation/pt_delays_in_vehicle_rerouting_{parts}"
+        ));
+        config.output_mut().output_dir = output_dir.clone();
+        let config = Arc::new(config);
+
+        let mut scenario = Scenario::load(config.clone());
+        if parts == 2 {
+            put_hub_on_partition_1(&mut scenario.network);
+        }
+        set_delay(
+            &mut scenario,
+            &Delay {
+                departure: "feeder_0800",
+                delays: r#"[{"stopIndex":0,"departureDelayOffset":180}]"#,
+            },
+        );
+        let answer = answer_with_local_0800(&scenario, PASSENGER);
+        let (address, _, _) =
+            RecordingRouter::start_with_answers(HashMap::from([(PASSENGER.to_string(), answer)]));
+
+        // One thread for each partition and one for the adapter, as in `local_qsim_routing`.
+        let barrier = Arc::new(Barrier::new(parts + 1));
+        let executor = AsyncExecutor::from_config(&config, barrier.clone());
+        let factory = TimetableRoutingAdapterFactory::new(
+            vec![address],
+            config.clone(),
+            executor.shutdown_handles(),
+            INTERVAL,
+            INFORMATION_DELAY,
+        );
+        let (router_handle, send, send_sd) = executor.spawn_thread("router", factory);
+        let adapters = vec![
+            AdapterHandleBuilder::default()
+                .shutdown_sender(send_sd)
+                .handle(router_handle)
+                .build()
+                .unwrap(),
+        ];
+        let mut services = ExternalServices::default();
+        services.insert(
+            ExternalServiceType::Routing("pt".into()),
+            send.clone().into(),
+        );
+
+        // No preplanning horizon, so the only requests are those from the vehicles.
+        let (extension, snapshots) = timetable_snapshots(INTERVAL, send_timetable_fn(send));
+        ControllerBuilder::default_with_scenario(scenario)
+            .agent_sources(vec![Arc::new(PreplanningHorizonAgentSource {
+                in_vehicle_rerouting: Some(InVehicleRerouting {
+                    information_delay: INFORMATION_DELAY,
+                }),
+            })])
+            .add_agent_source(StopDelayDriverAgentSource)
+            .extension(extension)
+            .external_services(services)
+            .global_barrier(barrier)
+            .adapter_handles(adapters)
+            .build()
+            .unwrap()
+            .run();
+        snapshots.join();
+
+        compare_event_folder(
+            "./assets/pt_delays/expected_events_in_vehicle_rerouting",
+            output_dir.join("output_events"),
+        )
+        .unwrap();
+    }
+}
+
+/// The answer of the router to the passenger: the plan elements of the passenger from the walk at
+/// hub to the walk at center, with `local_0800` (leaves hub at 08:10) instead of `trunk_0808`. The
+/// elements are copies of those of the plan (a walk and an interaction at hub, the pt leg and an
+/// interaction and a walk at center).
+fn answer_with_local_0800(scenario: &Scenario, person: &str) -> Vec<InternalPlanElement> {
+    let person = scenario
+        .population
+        .persons
+        .values()
+        .find(|p| p.id().external() == person)
+        .unwrap_or_else(|| panic!("No person {person}."));
+    let mut answer = person.selected_plan().unwrap().elements[5..10].to_vec();
+    let InternalPlanElement::Leg(leg) = &mut answer[2] else {
+        panic!("Expected the pt leg.");
+    };
+    let Some(InternalRoute::Pt(route)) = &mut leg.route else {
+        panic!("Expected a pt route.");
+    };
+    route.description.transit_route_id = Id::<TransitRoute>::get_from_ext("local_suburb_center");
+    route.description.transit_line_id = Id::<TransitLine>::get_from_ext("local");
+    route.description.boarding_time = Some(SimTime::from_secs(8 * 3600 + 600));
+    answer
 }
 
 /// Marks the origin activity of every pt trip of the selected plans with `PREPLANNING_HORIZON`

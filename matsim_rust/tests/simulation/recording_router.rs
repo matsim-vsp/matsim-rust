@@ -1,3 +1,4 @@
+use matsim_rust::generated::population::{Activity, Leg};
 use matsim_rust::generated::routing::routing_service_server::{
     RoutingService, RoutingServiceServer,
 };
@@ -6,6 +7,8 @@ use matsim_rust::generated::routing::timetable_service_server::{
 };
 use matsim_rust::generated::routing::timetable_update::Update;
 use matsim_rust::generated::routing::{Request, Response, TimetableUpdate};
+use matsim_rust::simulation::scenario::population::InternalPlanElement;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -26,9 +29,12 @@ pub struct RecordedRequest {
 }
 
 /// A router for tests that records the timetable stream and the requests instead of routing. It
-/// answers every request with an empty response, after the timetable version that the request
-/// names has arrived.
+/// answers every request after the timetable version that the request names has arrived, with
+/// the fixed answer of the person if it has one (see [`RecordingRouter::start_with_answers`]) and
+/// with an empty response otherwise.
 pub struct RecordingRouter {
+    /// The legs and activities of the fixed answers, by person id.
+    answers: HashMap<String, (Vec<Leg>, Vec<Activity>)>,
     updates: Arc<Mutex<Vec<TimetableUpdate>>>,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
     /// The iteration of the last `IterationStart` and the highest snapshot id that has arrived in
@@ -45,9 +51,39 @@ impl RecordingRouter {
         Arc<Mutex<Vec<TimetableUpdate>>>,
         Arc<Mutex<Vec<RecordedRequest>>>,
     ) {
+        Self::start_with_answers(HashMap::new())
+    }
+
+    /// Like [`Self::start`], but answers the requests of the persons in `answers` with their
+    /// elements (legs and activities, starting and ending with a leg) instead of an empty
+    /// response.
+    pub fn start_with_answers(
+        answers: HashMap<String, Vec<InternalPlanElement>>,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<TimetableUpdate>>>,
+        Arc<Mutex<Vec<RecordedRequest>>>,
+    ) {
+        let answers = answers
+            .into_iter()
+            .map(|(person, elements)| {
+                let legs = elements
+                    .iter()
+                    .filter_map(InternalPlanElement::as_leg)
+                    .map(Leg::from)
+                    .collect();
+                let activities = elements
+                    .iter()
+                    .filter_map(InternalPlanElement::as_activity)
+                    .map(Activity::from)
+                    .collect();
+                (person, (legs, activities))
+            })
+            .collect();
         let updates = Arc::new(Mutex::new(Vec::new()));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let router = Arc::new(RecordingRouter {
+            answers,
             updates: updates.clone(),
             requests: requests.clone(),
             known: watch::channel(None).0,
@@ -111,9 +147,16 @@ impl RoutingService for RecordingRouter {
                 )));
             }
         }
+        let (legs, activities) = self
+            .answers
+            .get(&request.person_id)
+            .cloned()
+            .unwrap_or_default();
         Ok(tonic::Response::new(Response {
             request_id: request.request_id,
             snapshot_version: version,
+            legs,
+            activities,
             ..Default::default()
         }))
     }

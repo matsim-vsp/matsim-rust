@@ -8,7 +8,7 @@ use crate::simulation::agents::SimulationAgentLogic;
 use crate::simulation::agents::agent::{
     ActivityAgent, ActivityLogic, LegAgent, LegLogic, NetworkDriverAgent, NetworkDriverLogic,
     NextPhase, PassengerAgent, PassengerLogic, ReadOnlyPerson, StuckLogic, TeleportationAgent,
-    TeleportationLogic, TransitDriverAgent, TransitTeleportation,
+    TeleportationLogic, TransitDriverAgent, TransitTeleportation, VehicleDeparture,
 };
 use crate::simulation::controller::ThreadLocalComputationalEnvironment;
 use crate::simulation::id::Id;
@@ -20,7 +20,7 @@ use crate::simulation::scenario::population::{
 };
 use crate::simulation::scenario::transit::{TransitLine, TransitStopFacility};
 use crate::simulation::scenario::trip_structure_utils::{
-    find_trip_span_starting_at_activity_default, identify_main_mode,
+    TripSpan, find_trip_span_starting_at_activity_default, identify_main_mode,
 };
 use crate::simulation::scenario::vehicles::InternalVehicle;
 use crate::simulation::scenario::{Coordinate, ScenarioCore};
@@ -58,6 +58,14 @@ pub struct PlanBasedSimulationLogic {
 pub struct AdaptivePlanBasedSimulationLogic {
     delegate: PlanBasedSimulationLogic,
     route_receiver: Option<Receiver<InternalRoutingResponse>>,
+    in_vehicle_rerouting: Option<InVehicleRerouting>,
+    // The answer to a request of a passenger who will likely miss its transfer, see
+    // `notify_vehicle_departed`. It is read when the passenger alights at the transfer stop, not in
+    // `notify_finished` like `route_receiver`.
+    transfer_receiver: Option<Receiver<InternalRoutingResponse>>,
+    // The plan element index of the pt leg that has asked for a rerouting in its vehicle, so that a
+    // leg asks at most once. Later pt legs have other indices.
+    asked_pt_leg: Option<usize>,
 }
 
 impl Debug for AdaptivePlanBasedSimulationLogic {
@@ -65,8 +73,21 @@ impl Debug for AdaptivePlanBasedSimulationLogic {
         f.debug_struct("AdaptivePlanBasedSimulationLogic")
             .field("delegate", &self.delegate)
             .field("route_receiver", &self.route_receiver.is_some())
+            .field("in_vehicle_rerouting", &self.in_vehicle_rerouting)
+            .field("transfer_receiver", &self.transfer_receiver.is_some())
+            .field("asked_pt_leg", &self.asked_pt_leg)
             .finish()
     }
+}
+
+/// The setting of passengers who reroute in their vehicle: a passenger who will likely miss its
+/// planned transfer asks the router for the rest of its trip from the transfer stop, and adopts the
+/// answer when it alights there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InVehicleRerouting {
+    /// g, the time by which information reaches the router. It must equal the information delay of
+    /// the routing adapter, so that the router knows the delays that the passenger knows.
+    pub information_delay: Duration,
 }
 
 impl Identifiable<InternalPerson> for PlanBasedSimulationLogic {
@@ -450,11 +471,25 @@ impl AdaptivePlanBasedSimulationLogic {
         Box::new(Self::new(person))
     }
 
+    /// Creates an agent like [`Self::new_agent`] that also reroutes in its vehicle before a
+    /// transfer that it will likely miss, see [`InVehicleRerouting`].
+    pub fn new_agent_with_in_vehicle_rerouting(
+        person: InternalPerson,
+        setting: InVehicleRerouting,
+    ) -> ActivityAgent {
+        let mut agent = Self::new(person);
+        agent.in_vehicle_rerouting = Some(setting);
+        Box::new(agent)
+    }
+
     // Private for the same reason as `PlanBasedSimulationLogic::new`.
     fn new(person: InternalPerson) -> Self {
         Self {
             delegate: PlanBasedSimulationLogic::new(person),
             route_receiver: None,
+            in_vehicle_rerouting: None,
+            transfer_receiver: None,
+            asked_pt_leg: None,
         }
     }
 
@@ -492,8 +527,6 @@ impl AdaptivePlanBasedSimulationLogic {
         departure_time: SimTime,
         now: SimTime,
     ) {
-        let (send, recv) = tokio::sync::oneshot::channel();
-
         let trip_span = find_trip_span_starting_at_activity_default(
             self.delegate.elements(),
             self.delegate.curr_plan_element,
@@ -521,8 +554,25 @@ impl AdaptivePlanBasedSimulationLogic {
             });
 
         let scenario_core = comp_env.scenario_core();
-        let (from_link, from) = routing_location(scenario_core, origin, &mode);
-        let (to_link, to) = routing_location(scenario_core, destination, &mode);
+        let from = routing_location(scenario_core, origin, &mode);
+        let to = routing_location(scenario_core, destination, &mode);
+
+        self.route_receiver =
+            Some(self.send_routing_request(comp_env, from, to, mode, departure_time, now));
+    }
+
+    /// Sends a request for a route between two `(link, coordinate)` locations to the routing
+    /// service of `mode`. The answer arrives on the returned receiver.
+    fn send_routing_request(
+        &self,
+        comp_env: &mut ThreadLocalComputationalEnvironment,
+        (from_link, from): (String, Coordinate),
+        (to_link, to): (String, Coordinate),
+        mode: String,
+        departure_time: SimTime,
+        now: SimTime,
+    ) -> Receiver<InternalRoutingResponse> {
+        let (send, recv) = tokio::sync::oneshot::channel();
 
         let payload = InternalRoutingRequestPayloadBuilder::default()
             .person_id(self.delegate.id().external().to_string())
@@ -549,7 +599,7 @@ impl AdaptivePlanBasedSimulationLogic {
             .blocking_send(RoutingAdapterMessage::Request(request))
             .expect("Routing adapter channel closed unexpectedly");
 
-        self.route_receiver = Some(recv);
+        recv
     }
 
     #[tracing::instrument(level = "trace", fields(person_id = self.delegate.id().external()))]
@@ -569,6 +619,10 @@ impl AdaptivePlanBasedSimulationLogic {
     #[tracing::instrument(level = "trace", fields(person_id = self.delegate.id().external()))]
     fn blocking_recv(&mut self, _now: SimTime) -> InternalRoutingResponse {
         let receiver = self.route_receiver.take().unwrap();
+        Self::receive(receiver)
+    }
+
+    fn receive(receiver: Receiver<InternalRoutingResponse>) -> InternalRoutingResponse {
         let response = receiver
             .blocking_recv()
             .expect("InternalRoutingRequest channel closed unexpectedly");
@@ -596,6 +650,115 @@ impl AdaptivePlanBasedSimulationLogic {
 
         // Replace the trip elements (legs and intermediate activities) with the new response
         span.replace_trip_elements(elements, response.elements);
+    }
+
+    /// The trip that the current pt leg belongs to.
+    fn current_trip_span(&self) -> TripSpan {
+        let elements = self.delegate.elements();
+        let origin = (0..self.delegate.curr_plan_element)
+            .rev()
+            .find(|&index| {
+                elements[index]
+                    .as_activity()
+                    .is_some_and(|activity| !activity.is_interaction())
+            })
+            .expect("A leg must follow an activity that is not an interaction");
+        find_trip_span_starting_at_activity_default(elements, origin)
+            .expect("No trip found for the current leg")
+    }
+
+    /// The transfer that the plan has after the current pt leg, within the same trip: the planned
+    /// boarding time of the next pt leg and the sum of the planned travel times of the legs between
+    /// the two pt legs (the walk between the vehicles; a missing travel time counts as 0). `None`
+    /// if the trip has no further pt leg.
+    fn planned_transfer(&self) -> Option<(Option<SimTime>, Duration)> {
+        let mut walk = Duration::ZERO;
+        for element in &self.delegate.elements()[self.delegate.curr_plan_element + 1..] {
+            match element {
+                InternalPlanElement::Activity(activity) if !activity.is_interaction() => {
+                    return None;
+                }
+                InternalPlanElement::Activity(_) => {}
+                InternalPlanElement::Leg(leg) => {
+                    if let Some(pt) = leg.route.as_ref().and_then(InternalRoute::as_pt) {
+                        return Some((pt.description.boarding_time, walk));
+                    }
+                    walk += leg.trav_time.unwrap_or_default();
+                }
+            }
+        }
+        None
+    }
+
+    /// Asks the router for the rest of the trip from the transfer stop, for a passenger who will
+    /// reach the stop at `arrival` (t_w) and has a transfer planned there, and remembers that the
+    /// current pt leg has asked.
+    #[tracing::instrument(level = "trace", skip(self, comp_env), fields(person_id = self.delegate.id().external()))]
+    fn call_router_from_transfer_stop(
+        &mut self,
+        comp_env: &mut ThreadLocalComputationalEnvironment,
+        transfer_stop: &Id<TransitStopFacility>,
+        arrival: SimTime,
+        now: SimTime,
+    ) {
+        let span = self.current_trip_span();
+        let elements = self.delegate.elements();
+        let mode = identify_main_mode(span.trip_elements(elements)).unwrap_or_else(|| {
+            panic!(
+                "Could not identify main mode for the trip of agent {:?}",
+                self.delegate.id()
+            )
+        });
+
+        let scenario_core = comp_env.scenario_core();
+        let facility = scenario_core
+            .transit_schedule
+            .facility(transfer_stop)
+            .unwrap_or_else(|| panic!("Unknown transfer stop {}", transfer_stop.external()));
+        let from = (
+            facility
+                .link_ref_id
+                .as_ref()
+                .unwrap_or_else(|| panic!("Transfer stop {} has no link", transfer_stop.external()))
+                .external()
+                .to_string(),
+            facility.coord.clone(),
+        );
+        let to = routing_location(scenario_core, span.destination(elements), &mode);
+
+        self.transfer_receiver =
+            Some(self.send_routing_request(comp_env, from, to, mode, arrival, now));
+        self.asked_pt_leg = Some(self.delegate.curr_plan_element);
+    }
+
+    /// Replaces the rest of the trip after the transfer stop with the elements of the response.
+    /// They start and end with a leg and replace everything from the leg after the interaction
+    /// activity at the transfer stop (the one that directly follows the current pt leg) up to the
+    /// destination of the trip, exclusive. An empty response keeps the plan.
+    fn replace_rest_of_trip(
+        &mut self,
+        response: InternalRoutingResponse,
+        transfer_link: &Id<Link>,
+    ) {
+        if response.elements.is_empty() {
+            return;
+        }
+
+        let span = self.current_trip_span();
+        let interaction_index = self.delegate.curr_plan_element + 1;
+        let elements = self.delegate.elements_mut();
+        assert!(
+            elements[interaction_index]
+                .as_activity()
+                .is_some_and(
+                    |activity| activity.is_interaction() && activity.link_id() == transfer_link
+                ),
+            "The element after the current pt leg must be an interaction activity at the transfer stop"
+        );
+        elements.splice(
+            interaction_index + 1..span.destination_index(),
+            response.elements,
+        );
     }
 }
 
@@ -772,10 +935,80 @@ impl PassengerLogic for AdaptivePlanBasedSimulationLogic {
         stop: &Id<TransitStopFacility>,
         now: SimTime,
     ) -> bool {
-        self.delegate.wants_to_alight(comp_env, stop, now)
+        let alight = self.delegate.wants_to_alight(comp_env, stop, now);
+        if alight && let Some(receiver) = self.transfer_receiver.take() {
+            let response = Self::receive(receiver);
+            let transfer_link = comp_env
+                .scenario_core()
+                .transit_schedule
+                .stop_link(stop)
+                .unwrap_or_else(|| panic!("Transfer stop {} has no link", stop.external()))
+                .clone();
+            self.replace_rest_of_trip(response, &transfer_link);
+        }
+        alight
     }
     fn notify_left_vehicle(&mut self, now: SimTime) {
         self.delegate.notify_left_vehicle(now);
+    }
+
+    /// A passenger who will likely miss its planned transfer asks the router for the rest of its
+    /// trip from the transfer stop, at the latest departure of its vehicle that is still at least
+    /// g (the information delay) before the expected arrival t_w at the transfer stop. It adopts the
+    /// answer when it alights there, see `wants_to_alight`.
+    fn notify_vehicle_departed(
+        &mut self,
+        comp_env: &mut ThreadLocalComputationalEnvironment,
+        departure: &VehicleDeparture,
+    ) {
+        let Some(setting) = self.in_vehicle_rerouting else {
+            // not configured routing from transfer stop
+            return;
+        };
+        if self.asked_pt_leg == Some(self.delegate.curr_plan_element) {
+            // already sent a request for the current pt leg, do not send another one
+            return;
+        }
+
+        let transfer_stop = self.delegate.egress_stop();
+        let Some(position) = departure
+            .upcoming_stops
+            .iter()
+            .position(|stop| *stop == transfer_stop)
+        else {
+            return;
+        };
+
+        let arrival = departure.expected[position].arrival;
+        let Some((boarding_time, walk)) = self.planned_transfer() else {
+            // No further pt leg in the trip, so no transfer to miss.
+            return;
+        };
+
+        // Decide at the last departure that is at least g before t_w: the next stop is the transfer
+        // stop, or the next departure is less than g before t_w. Earlier departures leave it to a
+        // later one, which knows more.
+
+        // true if next stop is the transfer stop.
+        let next_stop_arrival = position == 0;
+
+        // true if next stop departure is too late for the information delay. Idea: wait as much as
+        // one can in order to shoot the requests (otherwise, routing information might be outdated).
+        // This is the case if arrival - information_delay is less than the next departure time.
+        // In this case, it couldn't be ensured that there is no busy waiting.
+        let next_departure_too_late =
+            departure.expected[0].departure > arrival.saturating_sub(setting.information_delay);
+        let latest = next_stop_arrival || next_departure_too_late;
+        if !latest {
+            return;
+        }
+
+        // Not asked yet: a later departure may show a larger delay.
+        if boarding_time.is_some_and(|boarding| arrival.saturating_add(walk) <= boarding) {
+            // If the agent can still reach the next leg in time, it does not ask for a new route.
+            return;
+        }
+        self.call_router_from_transfer_stop(comp_env, &transfer_stop, arrival, departure.time);
     }
 }
 
