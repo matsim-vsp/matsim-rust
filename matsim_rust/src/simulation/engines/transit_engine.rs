@@ -1,5 +1,7 @@
 use crate::simulation::agents::EndTime;
-use crate::simulation::agents::agent::{LegAgent, PassengerAgent, TransitDriverAgent};
+use crate::simulation::agents::agent::{
+    LegAgent, PassengerAgent, TransitDriverAgent, VehicleDeparture,
+};
 use crate::simulation::controller::ThreadLocalComputationalEnvironment;
 use crate::simulation::engines::{
     emit_partition_enter_events_for_agent, emit_partition_leave_events_for_agent,
@@ -15,6 +17,7 @@ use crate::simulation::messaging::partition_change::{
     PartitionChangeContext, PartitionChangeEntity,
 };
 use crate::simulation::pt::schedule::{DepartureSequenceInRoute, TransitSimSchedule};
+use crate::simulation::pt::time_rules::{expected_times_after_departure, scheduled_times};
 use crate::simulation::queue::TimeQueue;
 use crate::simulation::scenario::transit::{RouteIndex, StopIndexInRoute, TransitStopFacility};
 use crate::simulation::scenario::vehicles::InternalVehicle;
@@ -539,6 +542,10 @@ impl TransitEngine {
             return;
         }
 
+        if !vehicle.passengers().is_empty() {
+            self.notify_passengers_of_departure(&mut vehicle, now);
+        }
+
         // A vehicle that is sent to another partition in this tick is received there after that
         // partition's transit step (see `LegEngine::do_step`), so it can arrive in the next tick at
         // the earliest. Locally, it arrives in the next tick at the earliest too, so that the result
@@ -554,6 +561,38 @@ impl TransitEngine {
             self.approaching.add_with_order(vehicle, now, order);
         } else {
             result.leaving.push((to, self.send(vehicle, to, now)));
+        }
+    }
+
+    /// Tells the passengers when their vehicle departs and when they can expect it at the stops to
+    /// come: from the schedule, the actual departure and the time rules alone.
+    fn notify_passengers_of_departure(&mut self, vehicle: &mut TransitVehicle, now: SimTime) {
+        let driver = vehicle.driver();
+        let (route_index, stop_index) = driver.route_stop();
+        let transit = self.schedule.schedule();
+        let route = transit.route(route_index);
+        let (_, departure) = transit
+            .indexed_departures_of(route_index)
+            .find(|(_, departure)| &departure.id == driver.departure())
+            .expect("The departure of a driver belongs to its route.");
+        let scheduled: Vec<_> = route
+            .stops
+            .iter()
+            .map(|stop| scheduled_times(departure, stop))
+            .collect();
+        let expected =
+            expected_times_after_departure(&scheduled, stop_index.index(), now, &self.clock);
+        let stop = driver.stop().clone();
+        let upcoming_stops = driver.upcoming_stops().to_vec();
+        debug_assert_eq!(upcoming_stops.len(), expected.len());
+        let departure = VehicleDeparture {
+            stop: &stop,
+            time: now,
+            upcoming_stops: &upcoming_stops,
+            expected: &expected,
+        };
+        for passenger in vehicle.passengers_mut() {
+            passenger.notify_vehicle_departed(&mut self.comp_env, &departure);
         }
     }
 
@@ -702,7 +741,12 @@ impl TransitEngine {
 #[cfg(test)]
 mod tests {
     use super::TransitEngine;
-    use crate::simulation::agents::agent::{LegAgent, PassengerAgent};
+    use crate::simulation::Identifiable;
+    use crate::simulation::agents::SimulationAgentLogic;
+    use crate::simulation::agents::agent::{
+        LegAgent, LegLogic, NetworkDriverAgent, NextPhase, PassengerAgent, PassengerLogic,
+        TeleportationAgent, TransitDriverAgent, VehicleDeparture,
+    };
     use crate::simulation::config::TransitSimulation;
     use crate::simulation::controller::ThreadLocalComputationalEnvironment;
     use crate::simulation::events::{
@@ -713,9 +757,12 @@ mod tests {
     use crate::simulation::pt::schedule::{
         TransitSimSchedule, give_each_departure_its_own_vehicle,
     };
+    use crate::simulation::pt::stop_delays::{STOP_DELAYS_ATTRIBUTE, StopDelayDriver, StopDelays};
+    use crate::simulation::scenario::network::Link;
     use crate::simulation::scenario::network::Network;
+    use crate::simulation::scenario::population::InternalPerson;
     use crate::simulation::scenario::population::Population;
-    use crate::simulation::scenario::transit::TransitSchedule;
+    use crate::simulation::scenario::transit::{TransitLine, TransitSchedule, TransitStopFacility};
     use crate::simulation::scenario::vehicles::Garage;
     use crate::simulation::time::{SimClock, SimTime, Tick};
     use crate::test_utils::create_pt_agent;
@@ -724,6 +771,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::Arc;
+    use std::sync::Mutex;
 
     /// The tutorial's route 1to3 departs at 06:00, 06:15 and 06:30 from stop 1, halts at stop 2a
     /// from 3:20 to 4:00 minutes later and reaches stop 3 after 9 minutes.
@@ -778,7 +826,12 @@ mod tests {
         let schedule = engine.schedule.clone();
         for index in schedule.departures_starting_on(engine.rank) {
             if schedule.schedule().departure(index).departure_time == now {
-                let driver = Box::new(PlannedDriver::new(&schedule, index, now));
+                let delays = StopDelays::of_departure(schedule.schedule(), index);
+                let driver: TransitDriverAgent = if delays.is_empty() {
+                    Box::new(PlannedDriver::new(&schedule, index, now))
+                } else {
+                    Box::new(StopDelayDriver::new(&schedule, index, now, delays))
+                };
                 engine.receive_driver(Tick::new(tick), driver);
             }
         }
@@ -1076,5 +1129,145 @@ mod tests {
         ]
         .map(|(time, vehicle, stop)| (time, vehicle.to_owned(), stop.to_owned()));
         assert_eq!(*arrivals.borrow(), expected);
+    }
+
+    /// (stop, departure, expected arrival at stop "3") as seen by a passenger.
+    type Departures = Arc<Mutex<Vec<(String, SimTime, SimTime)>>>;
+
+    /// A passenger that records what it learns about its vehicle and delegates everything else.
+    struct RecordingPassenger {
+        inner: PassengerAgent,
+        departures: Departures,
+    }
+
+    impl Identifiable<InternalPerson> for RecordingPassenger {
+        fn id(&self) -> &Id<InternalPerson> {
+            self.inner.id()
+        }
+    }
+
+    impl SimulationAgentLogic for RecordingPassenger {
+        fn into_person(self: Box<Self>) -> Option<InternalPerson> {
+            self.inner.into_person()
+        }
+    }
+
+    impl LegLogic for RecordingPassenger {
+        fn mode(&self) -> &Id<String> {
+            self.inner.mode()
+        }
+        fn routing_mode(&self) -> Option<&Id<String>> {
+            self.inner.routing_mode()
+        }
+        fn departure_link(&self) -> &Id<Link> {
+            self.inner.departure_link()
+        }
+        fn curr_link_id(&self) -> Option<&Id<Link>> {
+            self.inner.curr_link_id()
+        }
+        fn try_into_network(self: Box<Self>) -> Result<NetworkDriverAgent, LegAgent> {
+            Err(self)
+        }
+        fn try_into_teleportation(self: Box<Self>) -> Result<TeleportationAgent, LegAgent> {
+            Err(self)
+        }
+        fn try_into_passenger(self: Box<Self>) -> Result<PassengerAgent, LegAgent> {
+            Ok(self)
+        }
+        fn try_into_transit_driver(self: Box<Self>) -> Result<TransitDriverAgent, LegAgent> {
+            Err(self)
+        }
+        fn finish_leg(self: Box<Self>, now: SimTime) -> NextPhase {
+            self.inner.finish_leg(now)
+        }
+    }
+
+    impl PassengerLogic for RecordingPassenger {
+        fn access_stop(&self) -> Id<TransitStopFacility> {
+            self.inner.access_stop()
+        }
+        fn egress_stop(&self) -> Id<TransitStopFacility> {
+            self.inner.egress_stop()
+        }
+        fn wants_to_board(
+            &mut self,
+            comp_env: &mut ThreadLocalComputationalEnvironment,
+            line: &Id<TransitLine>,
+            stops_to_come: &[Id<TransitStopFacility>],
+            now: SimTime,
+        ) -> bool {
+            self.inner
+                .wants_to_board(comp_env, line, stops_to_come, now)
+        }
+        fn wants_to_alight(
+            &mut self,
+            comp_env: &mut ThreadLocalComputationalEnvironment,
+            stop: &Id<TransitStopFacility>,
+            now: SimTime,
+        ) -> bool {
+            self.inner.wants_to_alight(comp_env, stop, now)
+        }
+        fn notify_left_vehicle(&mut self, now: SimTime) {
+            self.inner.notify_left_vehicle(now);
+        }
+        fn notify_vehicle_departed(
+            &mut self,
+            _comp_env: &mut ThreadLocalComputationalEnvironment,
+            departure: &VehicleDeparture,
+        ) {
+            let at_three = departure
+                .upcoming_stops
+                .iter()
+                .position(|stop| stop.external() == "3")
+                .unwrap();
+            self.departures.lock().unwrap().push((
+                departure.stop.external().to_owned(),
+                departure.time,
+                departure.expected[at_three].arrival,
+            ));
+        }
+    }
+
+    #[deterministic_id_test]
+    fn a_passenger_learns_the_departures_of_its_vehicle_without_the_pre_drawn_delays() {
+        // The 06:15 departure arrives 120 s late at stop 2a (position 1 in its route).
+        let schedule = tutorial_schedule_with_transit(1, || {
+            let mut transit =
+                TransitSchedule::from_file(Path::new("./assets/pt_tutorial/transitschedule.xml"));
+            let (delayed, _) = transit
+                .indexed_departures()
+                .find(|&(index, departure)| {
+                    departure.id.external() == "02"
+                        && transit.route(transit.departure_route(index)).id.external() == "1to3"
+                })
+                .unwrap();
+            transit.departure_mut(delayed).attributes.insert(
+                STOP_DELAYS_ATTRIBUTE,
+                r#"[{"stopIndex":1,"arrivalDelayOffset":120}]"#,
+            );
+            transit
+        });
+        let mut engines = [TransitEngine::new(
+            schedule,
+            0,
+            ThreadLocalComputationalEnvironment::default(),
+            SimClock::new(1),
+        )];
+        let departures = Departures::default();
+        let passenger = Box::new(RecordingPassenger {
+            inner: create_pt_agent(1, "Blue Line", "1", "3", "11", "33"),
+            departures: departures.clone(),
+        });
+
+        run(&mut engines, vec![(SIX + 300, passenger)], SIX + 1800);
+
+        let at = |seconds: u64| SimTime::from_secs(SIX + seconds);
+        assert_eq!(
+            *departures.lock().unwrap(),
+            [
+                ("1".to_owned(), at(900), at(900 + 540)),
+                ("2a".to_owned(), at(900 + 320), at(900 + 540 + 80))
+            ]
+        );
     }
 }
