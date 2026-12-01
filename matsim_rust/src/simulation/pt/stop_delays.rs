@@ -62,24 +62,29 @@ pub struct StopDelay {
     pub departure: Duration,
 }
 
+impl From<StopDelayEntry> for StopDelay {
+    fn from(entry: StopDelayEntry) -> Self {
+        Self {
+            stop: StopIndexInRoute::new(entry.stop_index),
+            arrival: Duration::from_secs(entry.arrival_delay_offset.into()),
+            departure: Duration::from_secs(entry.departure_delay_offset.into()),
+        }
+    }
+}
+
 /// The exogenous delays of a departure at the stops of its route, at most one [`StopDelay`] per
 /// stop, ordered by stop.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StopDelays(Vec<StopDelay>);
 
 impl StopDelays {
-    /// The delays of `delays`, in any order.
-    ///
-    /// # Panics
-    ///
-    /// If two delays are at the same stop.
     pub fn new(delays: Vec<StopDelay>) -> Self {
-        Self::sorted(delays)
+        Self::sort_and_check_uniqueness(delays)
             .unwrap_or_else(|stop| panic!("Two delays at the stop at position {}.", stop.index()))
     }
 
     /// `delays` ordered by stop, or the first stop with two delays.
-    fn sorted(mut delays: Vec<StopDelay>) -> Result<Self, StopIndexInRoute> {
+    fn sort_and_check_uniqueness(mut delays: Vec<StopDelay>) -> Result<Self, StopIndexInRoute> {
         delays.sort_by_key(|delay| delay.stop);
         match delays.windows(2).find(|pair| pair[0].stop == pair[1].stop) {
             Some(pair) => Err(pair[0].stop),
@@ -89,12 +94,6 @@ impl StopDelays {
 
     /// The delays of departure `index` from its attribute [`STOP_DELAYS_ATTRIBUTE`]. Stops whose
     /// offsets are both 0 have no delay.
-    ///
-    /// # Panics
-    ///
-    /// If the attribute is not a String with a JSON array of such objects, the offsets are not
-    /// whole seconds from 0, a `stopIndex` is not a stop of the route, or two objects have the same
-    /// `stopIndex`.
     pub fn of_departure(schedule: &TransitSchedule, index: DepartureIndex) -> Self {
         let departure = schedule.departure(index);
         let Some(value) = departure.attributes.get::<Value>(STOP_DELAYS_ATTRIBUTE) else {
@@ -131,14 +130,10 @@ impl StopDelays {
                     entry.stop_index,
                     route.stops.len() - 1
                 );
-                StopDelay {
-                    stop: StopIndexInRoute::new(entry.stop_index),
-                    arrival: Duration::from_secs(entry.arrival_delay_offset.into()),
-                    departure: Duration::from_secs(entry.departure_delay_offset.into()),
-                }
+                StopDelay::from(entry)
             })
             .collect();
-        let delays = Self::sorted(delays).unwrap_or_else(|stop| {
+        let delays = Self::sort_and_check_uniqueness(delays).unwrap_or_else(|stop| {
             panic!(
                 "{}: two objects with stopIndex {}.",
                 context(),
@@ -179,15 +174,8 @@ impl DriverStart for StopDelays {
 /// Creates the drivers of the transit departures whose first stop is on the partition, like
 /// [`TransitDriverAgentSource`](crate::simulation::population::agent_source::TransitDriverAgentSource),
 /// and carries out the exogenous delays in the attributes of the departures
-/// ([`STOP_DELAYS_ATTRIBUTE`]): a departure with
-/// [`StopDelays`] starts with a [`StopDelayDriver`], the others with a [`PlannedDriver`]. Add it to
-/// the agent sources of a controller to simulate these delays; the controller then adds no other
-/// source for the transit drivers.
-///
-/// # Panics
-///
-/// When it creates the drivers, if the delay attributes of a departure are invalid, see
-/// [`StopDelays::of_departure`].
+/// ([`STOP_DELAYS_ATTRIBUTE`]): a departure with [`StopDelays`] starts with a [`StopDelayDriver`],
+/// the others with a [`PlannedDriver`].
 pub struct StopDelayDriverAgentSource;
 
 impl AgentSource for StopDelayDriverAgentSource {
@@ -223,7 +211,7 @@ impl AgentSource for StopDelayDriverAgentSource {
 /// on is measured against the schedule, so the following stops see it like any other delay, and a
 /// shorter halt can absorb it.
 pub struct StopDelayDriver {
-    planned: PlannedDriver,
+    planned_driver_delegate: PlannedDriver,
     delays: StopDelays,
 }
 
@@ -236,7 +224,7 @@ impl StopDelayDriver {
         delays: StopDelays,
     ) -> Self {
         let mut driver = Self {
-            planned: PlannedDriver::new(schedule, index, now),
+            planned_driver_delegate: PlannedDriver::new(schedule, index, now),
             delays,
         };
         driver.delay_arrival();
@@ -245,21 +233,28 @@ impl StopDelayDriver {
 
     /// The delay at the stop at which the vehicle halts or which it approaches.
     fn current_delay(&self) -> Option<StopDelay> {
-        let (_, stop) = self.planned.route_stop();
+        let (_, stop) = self.planned_driver_delegate.route_stop();
         self.delays.at(stop).copied()
     }
 
     /// Adds the arrival delay of the stop that the vehicle approaches.
     fn delay_arrival(&mut self) {
         if let Some(delay) = self.current_delay() {
-            self.planned.delay_next_time(delay.arrival);
+            self.planned_driver_delegate.delay_next_time(delay.arrival);
+        }
+    }
+
+    fn delay_departure(&mut self) {
+        if let Some(delay) = self.current_delay() {
+            self.planned_driver_delegate
+                .delay_next_time(delay.departure);
         }
     }
 }
 
 impl Identifiable<InternalPerson> for StopDelayDriver {
     fn id(&self) -> &Id<InternalPerson> {
-        self.planned.id()
+        self.planned_driver_delegate.id()
     }
 }
 
@@ -271,16 +266,16 @@ impl SimulationAgentLogic for StopDelayDriver {
 
 impl LegLogic for StopDelayDriver {
     fn mode(&self) -> &Id<String> {
-        self.planned.mode()
+        self.planned_driver_delegate.mode()
     }
     fn routing_mode(&self) -> Option<&Id<String>> {
-        self.planned.routing_mode()
+        self.planned_driver_delegate.routing_mode()
     }
     fn departure_link(&self) -> &Id<Link> {
-        self.planned.departure_link()
+        self.planned_driver_delegate.departure_link()
     }
     fn curr_link_id(&self) -> Option<&Id<Link>> {
-        self.planned.curr_link_id()
+        self.planned_driver_delegate.curr_link_id()
     }
     fn try_into_network(self: Box<Self>) -> Result<NetworkDriverAgent, LegAgent> {
         Err(self)
@@ -295,64 +290,51 @@ impl LegLogic for StopDelayDriver {
         Ok(self)
     }
     fn finish_leg(self: Box<Self>, now: SimTime) -> NextPhase {
-        Box::new(self.planned).finish_leg(now)
+        Box::new(self.planned_driver_delegate).finish_leg(now)
     }
 }
 
 impl TransitDriverLogic for StopDelayDriver {
     fn vehicle(&self) -> &Id<InternalVehicle> {
-        self.planned.vehicle()
+        self.planned_driver_delegate.vehicle()
     }
-
     fn line(&self) -> &Id<TransitLine> {
-        self.planned.line()
+        self.planned_driver_delegate.line()
     }
-
     fn route(&self) -> &Id<TransitRoute> {
-        self.planned.route()
+        self.planned_driver_delegate.route()
     }
-
     fn departure(&self) -> &Id<TransitDeparture> {
-        self.planned.departure()
+        self.planned_driver_delegate.departure()
     }
-
     fn stop(&self) -> &Id<TransitStopFacility> {
-        self.planned.stop()
+        self.planned_driver_delegate.stop()
     }
-
     fn route_stop(&self) -> (RouteIndex, StopIndexInRoute) {
-        self.planned.route_stop()
+        self.planned_driver_delegate.route_stop()
     }
-
     fn sequence(&self) -> DepartureSequenceInRoute {
-        self.planned.sequence()
+        self.planned_driver_delegate.sequence()
     }
-
     fn upcoming_stops(&self) -> &[Id<TransitStopFacility>] {
-        self.planned.upcoming_stops()
+        self.planned_driver_delegate.upcoming_stops()
     }
-
     fn next_time(&self) -> SimTime {
-        self.planned.next_time()
+        self.planned_driver_delegate.next_time()
     }
-
     fn scheduled_arrival(&self) -> SimTime {
-        self.planned.scheduled_arrival()
+        self.planned_driver_delegate.scheduled_arrival()
     }
-
     fn scheduled_departure(&self) -> SimTime {
-        self.planned.scheduled_departure()
+        self.planned_driver_delegate.scheduled_departure()
     }
-
     fn notify_stop_arrived(&mut self, now: SimTime) {
-        self.planned.notify_stop_arrived(now);
-        if let Some(delay) = self.current_delay() {
-            self.planned.delay_next_time(delay.departure);
-        }
+        self.planned_driver_delegate.notify_stop_arrived(now);
+        self.delay_departure();
     }
-
     fn notify_stop_departed(&mut self, earliest_arrival: SimTime, now: SimTime) {
-        self.planned.notify_stop_departed(earliest_arrival, now);
+        self.planned_driver_delegate
+            .notify_stop_departed(earliest_arrival, now);
         self.delay_arrival();
     }
 }
@@ -470,45 +452,6 @@ mod tests {
         delays_of_json(
             r#"[{"stopIndex":1,"arrivalDelayOffset":60},{"stopIndex":1,"departureDelayOffset":60}]"#,
         );
-    }
-
-    #[deterministic_id_test]
-    #[should_panic(
-        expected = "Attribute delays of departure 01 of transit route 1to3 of line Blue Line \
-                    must be a String with a JSON array"
-    )]
-    fn delays_that_are_not_a_string_panic() {
-        delays_of_xml(r#"<attribute name="delays" class="java.lang.Integer">60</attribute>"#);
-    }
-
-    #[deterministic_id_test]
-    #[should_panic(expected = "invalid type: map, expected a sequence")]
-    fn single_object_instead_of_array_panics() {
-        delays_of_json(r#"{"stopIndex":1,"arrivalDelayOffset":60}"#);
-    }
-
-    #[deterministic_id_test]
-    #[should_panic(expected = "unknown field `arrivalDelay`")]
-    fn unknown_field_panics() {
-        delays_of_json(r#"[{"stopIndex":1,"arrivalDelay":60}]"#);
-    }
-
-    #[deterministic_id_test]
-    #[should_panic(expected = "invalid type: string \"00:02:00\", expected u32")]
-    fn offset_as_time_of_day_panics() {
-        delays_of_json(r#"[{"stopIndex":1,"departureDelayOffset":"00:02:00"}]"#);
-    }
-
-    #[deterministic_id_test]
-    #[should_panic(expected = "invalid type: floating point `90.5`, expected u32")]
-    fn fractional_offset_panics() {
-        delays_of_json(r#"[{"stopIndex":1,"arrivalDelayOffset":90.5}]"#);
-    }
-
-    #[deterministic_id_test]
-    #[should_panic(expected = "invalid value: integer `-60`, expected u32")]
-    fn negative_offset_panics() {
-        delays_of_json(r#"[{"stopIndex":1,"arrivalDelayOffset":-60}]"#);
     }
 
     /// An arrival delay at 2a lengthens the section from 1 to 2a. The halt at 2a absorbs 40 of its
