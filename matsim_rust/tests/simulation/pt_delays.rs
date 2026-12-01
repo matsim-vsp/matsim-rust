@@ -195,10 +195,13 @@ fn timetable_updates_reach_the_router() {
     // One thread for each partition and one for the adapter, as in `local_qsim_routing`.
     let barrier = Arc::new(Barrier::new(config.partitioning().num_parts as usize + 1));
     let executor = AsyncExecutor::from_config(&config, barrier.clone());
+    let interval = Duration::from_secs(60);
     let factory = TimetableRoutingAdapterFactory::new(
         vec![address],
         config.clone(),
         executor.shutdown_handles(),
+        interval,
+        Duration::ZERO,
     );
     let (router_handle, send, send_sd) = executor.spawn_thread("router", factory);
     let adapters = vec![
@@ -217,8 +220,7 @@ fn timetable_updates_reach_the_router() {
             delays: r#"[{"stopIndex":0,"departureDelayOffset":300}]"#,
         },
     );
-    let (extension, snapshots) =
-        timetable_snapshots(Duration::from_secs(60), send_timetable_fn(send.clone()));
+    let (extension, snapshots) = timetable_snapshots(interval, send_timetable_fn(send.clone()));
     ControllerBuilder::default_with_scenario(scenario)
         .add_agent_source(StopDelayDriverAgentSource)
         .extension(extension)
@@ -268,7 +270,11 @@ fn timetable_updates_reach_the_router() {
         };
         assert_eq!(0, delta.iteration);
         assert_eq!(i as u32 + 1, delta.snapshot_id);
-        assert_eq!(delta.snapshot_id, delta.oldest_needed_snapshot_id);
+        // With an information delay of 0, one snapshot of grace.
+        assert_eq!(
+            delta.snapshot_id.saturating_sub(1),
+            delta.oldest_needed_snapshot_id
+        );
         local_0800_changed |= delta.trips.iter().any(|t| t.departure == local_0800);
     }
     assert!(local_0800_changed, "No delta changes local_0800.");

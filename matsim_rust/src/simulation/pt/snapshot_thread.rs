@@ -95,6 +95,7 @@ pub(crate) struct TransitStopEventHandler {
     rank: u32,
     interval: Duration,
     /// The id of the snapshot that the next report is for; starts at 1 in every iteration.
+    /// 0 corresponds to the base timetable, which is sent once when the snapshot thread starts.
     next_id: u32,
     /// The stop events since the last report.
     events: Vec<TransitStopEvent>,
@@ -159,12 +160,13 @@ impl TransitStopEventHandler {
                     collector.report(event.meta.iteration);
                     collector.next_id = 1;
                 }
-                MobsimEvent::Initialized | MobsimEvent::AfterSimStep(_) => {}
+                _ => {}
             }
         });
     }
 
-    /// Sends the buffered events as the report for `next_id` and advances it.
+    /// Sends the buffered events as the report for `next_id` and advances it. Called once a snapshot
+    /// bound is reached.
     fn report(&mut self, iteration: u32) {
         let report = PartitionReportMessage {
             iteration,
