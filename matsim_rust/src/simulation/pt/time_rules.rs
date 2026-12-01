@@ -8,7 +8,7 @@
 //! each other. They are not part of this module.
 
 use crate::simulation::scenario::transit::{TransitDeparture, TransitRouteStop};
-use crate::simulation::time::SimTime;
+use crate::simulation::time::{SimClock, SimTime};
 
 /// Arrival and departure at a stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,10 +59,42 @@ pub(crate) fn next_arrival(
     (scheduled_next_arrival + SimTime::from_duration(delay)).max(earliest_arrival)
 }
 
+/// The times at which a vehicle can be expected at the stops after `stop`, once it departed from
+/// `stop` at `departure`: from its schedule and the rules of this module alone, without the order
+/// within the route and without delays that are not observed yet. These are the times that a
+/// passenger in the vehicle can know. The arrival at a stop is at the next tick after the departure
+/// from the stop before at the earliest, as in the engine.
+pub(crate) fn expected_times_after_departure(
+    scheduled: &[StopTimes],
+    stop: usize,
+    departure: SimTime,
+    clock: &SimClock,
+) -> Vec<StopTimes> {
+    let mut expected = Vec::with_capacity(scheduled.len().saturating_sub(stop + 1));
+    let mut previous_departure = departure;
+    for j in stop + 1..scheduled.len() {
+        let earliest = clock.tick_to_time(clock.time_to_tick(previous_departure).next());
+        let arrival = next_arrival(
+            scheduled[j - 1].departure,
+            previous_departure,
+            scheduled[j].arrival,
+            earliest,
+        );
+        let times = apply_stop_time_constraints(scheduled[j], arrival);
+        previous_departure = times.departure;
+        expected.push(times);
+    }
+    expected
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{StopTimes, apply_stop_time_constraints, next_arrival};
+    use super::{
+        StopTimes, apply_stop_time_constraints, expected_times_after_departure, next_arrival,
+        scheduled_times,
+    };
     use crate::simulation::time::SimTime;
+    use macros::deterministic_id_test;
 
     fn secs(seconds: u64) -> SimTime {
         SimTime::from_secs(seconds)
@@ -130,5 +162,74 @@ mod tests {
             secs(121),
             next_arrival(secs(120), secs(120), secs(120), secs(121))
         );
+    }
+
+    /// Expected times of `b` of `two_routes` after the departure from stop `stop` (at `departure`
+    /// seconds after 06:00), given the events observed so far, and the forecast for comparison.
+    #[deterministic_id_test]
+    fn expected_times_follow_the_schedule_and_the_observed_delay() {
+        use crate::simulation::pt::forecast::tests::{departure_of, two_routes};
+        use crate::simulation::pt::forecast::{ScheduleForecast, StopEventKind, StopObservation};
+        use crate::simulation::time::SimClock;
+        use StopEventKind::{Arrival, Departure};
+
+        let schedule = two_routes();
+        let b = departure_of(&schedule, "b");
+        let transit = schedule.schedule();
+        let route = transit.route(transit.departure_route(b));
+        let scheduled_b: Vec<StopTimes> = route
+            .stops
+            .iter()
+            .map(|s| scheduled_times(transit.departure(b), s))
+            .collect();
+        let clock = SimClock::new(1);
+        let six = |seconds: u64| SimTime::from_secs(6 * 3600 + seconds);
+        let pairs = |p: &[(u64, u64)]| -> Vec<StopTimes> {
+            p.iter()
+                .map(|&(arrival, departure)| StopTimes {
+                    arrival: six(arrival),
+                    departure: six(departure),
+                })
+                .collect()
+        };
+        let facilities = ["1", "2a", "3"];
+        // (events observed so far as (kind, stop, seconds), last stop, its departure)
+        let cases = [
+            (
+                vec![(Arrival, 0, 0), (Departure, 0, 120)],
+                0,
+                120,
+                vec![(420, 420), (660, 660)],
+            ),
+            (
+                vec![
+                    (Arrival, 0, 0),
+                    (Departure, 0, 0),
+                    (Arrival, 1, 300),
+                    (Departure, 1, 480),
+                ],
+                1,
+                480,
+                vec![(720, 720)],
+            ),
+        ];
+        for (events, stop, departure, expected) in cases {
+            let result = expected_times_after_departure(&scheduled_b, stop, six(departure), &clock);
+            assert_eq!(pairs(&expected), result);
+
+            let mut forecast = ScheduleForecast::new(&schedule, 1);
+            for (kind, stop, seconds) in events {
+                forecast.observe(
+                    b,
+                    &StopObservation {
+                        kind,
+                        facility: crate::simulation::id::Id::get_from_ext(facilities[stop]),
+                        time: six(seconds),
+                    },
+                );
+            }
+            forecast.update(six(departure + 1));
+            assert_eq!(result, forecast.times(b)[stop + 1..]);
+        }
     }
 }
