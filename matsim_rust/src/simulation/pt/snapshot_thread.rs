@@ -8,7 +8,7 @@ use crate::simulation::id::Id;
 use crate::simulation::logging::init_std_out_logging_thread_local;
 use crate::simulation::pt::forecast::{ScheduleForecast, StopEventKind, StopObservation};
 use crate::simulation::pt::schedule::TransitSimSchedule;
-use crate::simulation::pt::snapshots::{Snapshot, SnapshotService, TransitStopEvent};
+use crate::simulation::pt::snapshots::{Snapshot, SnapshotId, SnapshotService, TransitStopEvent};
 use crate::simulation::pt::time_rules::StopTimes;
 use crate::simulation::scenario::ControllerScenario;
 use crate::simulation::scenario::transit::{
@@ -32,7 +32,7 @@ pub struct PartitionReportMessage {
     pub iteration: u32,
     pub rank: u32,
     /// The snapshot whose bound the partition has reached.
-    pub snapshot_id: u32,
+    pub snapshot_id: SnapshotId,
     /// The stop events since the last report, in the order of their production.
     pub events: Vec<TransitStopEvent>,
 }
@@ -96,7 +96,7 @@ pub(crate) struct TransitStopEventHandler {
     interval: Duration,
     /// The id of the snapshot that the next report is for; starts at 1 in every iteration.
     /// 0 corresponds to the base timetable, which is sent once when the snapshot thread starts.
-    next_id: u32,
+    next_id: SnapshotId,
     /// The stop events since the last report.
     events: Vec<TransitStopEvent>,
     sender: Sender<SnapshotInput>,
@@ -210,9 +210,9 @@ struct Iteration {
     id: u32,
     service: SnapshotService,
     /// The id of the next snapshot to close.
-    next_id: u32,
+    next_id: SnapshotId,
     /// The reports of snapshots that are not closed yet, by snapshot id.
-    pending: BTreeMap<u32, Vec<PartitionReportMessage>>,
+    pending: BTreeMap<SnapshotId, Vec<PartitionReportMessage>>,
     statistics: Statistics,
 }
 

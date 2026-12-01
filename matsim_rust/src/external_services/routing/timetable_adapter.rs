@@ -16,7 +16,7 @@ use crate::generated::routing::{
 use crate::simulation::config::Config;
 use crate::simulation::data_structures::RingIter;
 use crate::simulation::pt::snapshot_thread::{BaseTimetable, TimetableMessage};
-use crate::simulation::pt::snapshots::Snapshot;
+use crate::simulation::pt::snapshots::{Snapshot, SnapshotId};
 use crate::simulation::pt::time_rules::StopTimes;
 use crate::simulation::time::SimTime;
 use std::sync::{Arc, Mutex};
@@ -289,7 +289,7 @@ impl TimetableRoutingAdapter {
 fn convert_timetable_updates(
     message: TimetableMessage,
     departure_numbers: &mut Option<Vec<u32>>,
-    oldest_needed: impl FnOnce(u32) -> u32,
+    oldest_needed: impl FnOnce(SnapshotId) -> SnapshotId,
 ) -> Vec<TimetableUpdate> {
     let update = |update| TimetableUpdate {
         update: Some(update),
@@ -367,7 +367,7 @@ fn convert_delta(
     iteration: u32,
     snapshot: Snapshot,
     numbers: &[u32],
-    oldest_needed_snapshot_id: u32,
+    oldest_needed_snapshot_id: SnapshotId,
 ) -> TimetableDelta {
     TimetableDelta {
         iteration,
@@ -399,11 +399,15 @@ fn times_in_ns(times: &[StopTimes]) -> (Vec<u64>, Vec<u64>) {
 /// The snapshot that a request with the effect time `departure_time` needs: the one with the
 /// events up to `information_delay` before it, `max(0, departure_time - information_delay) /
 /// interval` rounded down.
-fn snapshot_id(departure_time: SimTime, information_delay: Duration, interval: Duration) -> u32 {
+fn snapshot_id(
+    departure_time: SimTime,
+    information_delay: Duration,
+    interval: Duration,
+) -> SnapshotId {
     let time = departure_time
         .as_duration()
         .saturating_sub(information_delay);
-    (time.as_nanos() / interval.as_nanos()) as u32
+    (time.as_nanos() / interval.as_nanos()) as SnapshotId
 }
 
 /// The oldest snapshot that routers must keep when snapshot `snapshot_id` is sent:
@@ -412,8 +416,12 @@ fn snapshot_id(departure_time: SimTime, information_delay: Duration, interval: D
 ///
 /// This is built on the contract that the simulation waits for the answer of a requests once it is due.
 /// Thus, when a new snapshot is sent, with a grace of 1 the oldest needed is the one before.
-fn oldest_needed(new_snapshot_id: u32, information_delay: Duration, interval: Duration) -> u32 {
-    let delay_snapshots = information_delay.as_nanos().div_ceil(interval.as_nanos()) as u32;
+fn oldest_needed(
+    new_snapshot_id: SnapshotId,
+    information_delay: Duration,
+    interval: Duration,
+) -> SnapshotId {
+    let delay_snapshots = information_delay.as_nanos().div_ceil(interval.as_nanos()) as SnapshotId;
     new_snapshot_id.saturating_sub(delay_snapshots + 1)
 }
 
