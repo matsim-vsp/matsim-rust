@@ -42,7 +42,7 @@ fn test_berlin(parts: u32) {
 
     compare_event_folder(
         "./tests/resources/berlin-v6.4-0.1pct",
-        output_dir.join("events"),
+        output_dir.join("output_events"),
     )
     .unwrap();
 }

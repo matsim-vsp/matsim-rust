@@ -57,7 +57,7 @@ fn equil_single_part_matches_expected_events() {
     controller.run();
     compare_event_folder(
         "./tests/resources/equil/expected_events",
-        output_dir.join("events"),
+        output_dir.join("output_events"),
     )
     .unwrap();
 }
@@ -78,7 +78,7 @@ fn equil_single_part_with_10_ticks_per_second_matches_expected_events() {
     controller.run();
     compare_event_folder(
         "./tests/resources/equil/expected_events_10_ticks",
-        output_dir.join("events"),
+        output_dir.join("output_events"),
     )
     .unwrap();
 }
@@ -96,7 +96,7 @@ fn equil_two_parts_matches_expected_events() {
     controller.run();
     compare_event_folder(
         "./tests/resources/equil/expected_events",
-        output_dir.join("events"),
+        output_dir.join("output_events"),
     )
     .unwrap();
 }
@@ -119,7 +119,7 @@ fn equil_two_parts_with_global_sync_matches_expected_events() {
     controller.run();
     compare_event_folder(
         "./tests/resources/equil/expected_events",
-        output_dir.join("events"),
+        output_dir.join("output_events"),
     )
     .unwrap();
 }
@@ -356,5 +356,5 @@ fn execute_adaptive(
         .build()
         .unwrap();
     controller.run();
-    compare_event_folder(expected_events, output_dir.join("events")).unwrap();
+    compare_event_folder(expected_events, output_dir.join("output_events")).unwrap();
 }

@@ -344,7 +344,7 @@ fn controller_writes_prefixed_output_files_and_preserves_event_names() {
                     .join(&events_name)
             )
             .unwrap(),
-            std::fs::read(output_dir.join("events").join(&events_name)).unwrap()
+            std::fs::read(output_dir.join("output_events").join(&events_name)).unwrap()
         );
     }
 }

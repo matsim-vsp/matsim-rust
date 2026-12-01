@@ -9,8 +9,8 @@
 //! Each test runs with one partition and with two, where hub is on a partition of its own (see
 //! [`put_hub_on_partition_1`]), and compares the events of both with the expected ones in
 //! `assets/pt_delays/expected_events_<test>`. After an intended change of the result, replace the
-//! reference with the events of the run with one partition, converted to XML with
-//! `merge_proto2xml_events`.
+//! reference with the events of the run with one partition, e.g. with `merge_events --folder
+//! <output>/output_events --output assets/pt_delays/expected_events_<test>/events.0.xml`.
 
 use crate::recording_router::RecordingRouter;
 use macros::deterministic_id_test;
@@ -22,7 +22,7 @@ use matsim_rust::generated::routing::timetable_update::Update;
 use matsim_rust::simulation::config::{CommandLineArgs, Config, PartitionMethod};
 use matsim_rust::simulation::controller::ExternalServices;
 use matsim_rust::simulation::controller::controller::ControllerBuilder;
-use matsim_rust::simulation::events::utils::compare_event_folder;
+use matsim_rust::simulation::events::utils::{compare_event_folder, merge_event_folder};
 use matsim_rust::simulation::id::Id;
 use matsim_rust::simulation::population::agent_source::PreplanningHorizonAgentSource;
 use matsim_rust::simulation::pt::snapshot_thread::timetable_snapshots;
@@ -76,7 +76,7 @@ fn run_and_compare(name: &str, delays: &[Delay]) {
             .run();
         compare_event_folder(
             format!("./assets/pt_delays/expected_events_{name}"),
-            output_dir.join("events"),
+            output_dir.join("output_events"),
         )
         .unwrap();
     }
@@ -303,8 +303,8 @@ fn versioned_requests_reach_the_router() {
     ));
     config.partitioning_mut().num_parts = 2;
     config.partitioning_mut().method = PartitionMethod::None;
-    config.output_mut().output_dir =
-        PathBuf::from("./test_output/simulation/pt_delays_versioned_requests");
+    let output_dir = PathBuf::from("./test_output/simulation/pt_delays_versioned_requests");
+    config.output_mut().output_dir = output_dir.clone();
     let config = Arc::new(config);
 
     // One thread for each partition and one for the adapter, as in `local_qsim_routing`.
@@ -355,6 +355,12 @@ fn versioned_requests_reach_the_router() {
         .unwrap()
         .run();
     snapshots.join();
+    merge_event_folder(
+        output_dir.join("output_events"),
+        output_dir.join("output_events.xml.zst"),
+        false,
+    )
+    .unwrap();
 
     // Requests with the same departure time arrive in no fixed order (two partitions and the
     // adapter run in their own threads), so compare them sorted.

@@ -22,7 +22,7 @@ fn pt_tutorial_matches_expected_events() {
     controller.run();
     compare_event_folder(
         "./tests/resources/pt_tutorial/expected_events",
-        output_dir.join("events"),
+        output_dir.join("output_events"),
     )
     .unwrap();
 }
@@ -68,7 +68,7 @@ fn pt_tutorial_schedule_based_matches_expected_events() {
             .run();
         compare_event_folder(
             "./tests/resources/pt_tutorial/expected_events_schedule_based",
-            output_dir.join("events"),
+            output_dir.join("output_events"),
         )
         .unwrap();
         experienced.push(Population::from_file(

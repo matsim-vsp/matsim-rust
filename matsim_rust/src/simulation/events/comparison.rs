@@ -350,7 +350,7 @@ fn validate_event_file(path: &Path) {
     event_file_family(path);
 }
 
-fn event_files_in_folder(folder: &Path) -> Vec<PathBuf> {
+pub(super) fn event_files_in_folder(folder: &Path) -> Vec<PathBuf> {
     assert!(
         folder.is_dir(),
         "Event folder does not exist or is not a directory: {}",
