@@ -106,7 +106,7 @@ fn three_links_single_part_matches_expected_events() {
 
     compare_event_folder(
         "./tests/resources/3-links/expected_events",
-        output_dir.join("events"),
+        output_dir.join("output_events"),
     )
     .unwrap();
 }
@@ -126,7 +126,7 @@ fn three_links_two_parts_match_expected_events() {
 
     compare_event_folder(
         "./tests/resources/3-links/expected_events",
-        output_dir.join("events"),
+        output_dir.join("output_events"),
     )
     .unwrap();
 }
@@ -157,7 +157,7 @@ fn three_links_bisect_completes_a_trip_across_partitions() {
         .run();
     compare_event_folder(
         "./tests/resources/3-links/expected_events",
-        output.path().join("bisect/events"),
+        output.path().join("bisect/output_events"),
     )
     .unwrap();
 }
@@ -189,7 +189,7 @@ fn stops_without_main_mode_are_assigned_to_nearest_partition() {
             .build()
             .unwrap();
         controller.run();
-        output_dir.join("events")
+        output_dir.join("output_events")
     };
 
     let single_part_events = run(1);

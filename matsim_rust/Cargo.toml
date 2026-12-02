@@ -30,7 +30,7 @@ clap = { version = "4.6.8", features = ["derive"] }
 prost = "0.14.6"
 # message types shared across MATSim projects (population, network, events, ...) and the gRPC client
 # of the routing service API
-matsim-schemas = { git = "https://github.com/matsim-org/matsim-schemas", tag = "v0.3.0", features = ["serde", "routing"] }
+matsim-schemas = { git = "https://github.com/matsim-org/matsim-schemas", tag = "v0.4.0", features = ["serde", "routing"] }
 # bytes replaces the signature of std::io::Cursor to implemnt Buf somehow...
 bytes = "1.12.2"
 serial_test = "4.0.1"

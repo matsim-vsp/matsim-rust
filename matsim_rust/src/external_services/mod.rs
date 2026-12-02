@@ -8,7 +8,7 @@ use std::thread;
 use std::thread::JoinHandle;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::{Receiver, Sender};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 pub mod routing;
 
@@ -148,12 +148,18 @@ impl AsyncExecutor {
             }
 
             // If we don't wait here, the runtime will exit before the shutdown tasks are joined.
+            let mut failed = 0;
             for r in join_all(vec).await {
                 if let Err(e) = r {
-                    eprintln!("task failed: {e}");
+                    error!("task failed: {e}");
+                    failed += 1;
                 }
             }
 
+            // The controller joins this thread and panics if this thread panicked, so the run fails.
+            if failed > 0 {
+                panic!("{failed} shutdown task(s) of the adapter failed, see the errors above.");
+            }
             info!("All shutdown tasks finished, exiting adapter.");
         });
         drop(_guard);

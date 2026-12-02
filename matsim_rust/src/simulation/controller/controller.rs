@@ -729,16 +729,16 @@ impl Controller {
             .join(format!("it.{}", last_iteration))
             .join("events");
 
-        let options = CopyOptions::new().overwrite(true);
-        fs_extra::dir::copy(&events_folder, output_path.as_ref(), &options).unwrap_or_else(
-            |error| {
-                panic!(
-                    "Failed to copy events folder from {} to {}: {error}",
-                    events_folder.display(),
-                    output_path.as_ref().display()
-                )
-            },
-        );
+        // The contents go to `output_events`, which fs_extra creates itself.
+        let events_target = output_path.as_ref().join("output_events");
+        let options = CopyOptions::new().overwrite(true).content_only(true);
+        fs_extra::dir::copy(&events_folder, &events_target, &options).unwrap_or_else(|error| {
+            panic!(
+                "Failed to copy events folder from {} to {}: {error}",
+                events_folder.display(),
+                events_target.display()
+            )
+        });
     }
 
     fn write_output_id_store(&self, output_path: impl AsRef<Path>) {

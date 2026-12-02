@@ -1,5 +1,7 @@
 use crate::simulation::events::{EventTrait, EventsManager, GenericEventBuilder, comparison};
-use crate::simulation::io::proto::proto_events::{PreparedEvent, PreparedProtoEventsReader};
+use crate::simulation::io::proto::proto_events::{
+    PreparedEvent, PreparedProtoEventsReader, ProtoEventsWriter,
+};
 use crate::simulation::io::xml::events::{XmlEventsReader, XmlEventsWriter};
 use crate::simulation::time::SimTime;
 use std::error::Error;
@@ -251,6 +253,104 @@ pub fn convert_proto_to_xml_events(
         "Finished writing to xml file ({}).",
         output_file_path.as_ref().to_str().unwrap()
     );
+    Ok(())
+}
+
+/// `path` as an absolute path without symbolic links. The file need not exist, but its directory.
+fn resolve_output(path: &Path) -> PathBuf {
+    if path.exists() {
+        return std::fs::canonicalize(path)
+            .unwrap_or_else(|error| panic!("Failed to resolve {}: {error}", path.display()));
+    }
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let parent = std::fs::canonicalize(parent)
+        .unwrap_or_else(|error| panic!("Failed to resolve {}: {error}", parent.display()));
+    parent.join(path.file_name().expect("The output must name a file."))
+}
+
+/// Merges the files `events.<rank>.<format>` in `folder` by time into the single file `output`, whose
+/// format follows its extension. Reading protobuf events needs the ids loaded. With `delete_input`, the
+/// files of the ranks are deleted afterwards, and `folder` too if it is empty then.
+///
+/// Panics if `output` is one of the event files in `folder`, also under another path, since writing
+/// it would truncate the input.
+pub fn merge_event_folder(
+    folder: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    delete_input: bool,
+) -> Result<(), FileTypeError> {
+    let folder = folder.as_ref();
+    let output = output.as_ref();
+    info!(
+        "Merging events of {} into {}",
+        folder.display(),
+        output.display()
+    );
+
+    // Decide the format before reading, so that an unsupported output fails early.
+    let output_extension = output.extension().ok_or(FileTypeError::NotGiven)?;
+    let is_proto = match output_extension
+        .to_str()
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("binpb") | Some("pbf") => true,
+        Some("xml") | Some("gz") | Some("zst") => false,
+        Some(other) => return Err(FileTypeError::Unimplemented(other.to_string())),
+        None => return Err(FileTypeError::NotValidUnicode),
+    };
+
+    let files = comparison::event_files_in_folder(folder);
+    // Registering the writer creates `output` and truncates it, which must not hit an input.
+    let resolved_output = resolve_output(output);
+    for file in &files {
+        let resolved_input = std::fs::canonicalize(file)
+            .unwrap_or_else(|error| panic!("Failed to resolve {}: {error}", file.display()));
+        assert_ne!(
+            resolved_input,
+            resolved_output,
+            "The output {} is one of the event files in {}.",
+            output.display(),
+            folder.display()
+        );
+    }
+
+    let mut manager = EventsManager::new();
+    if is_proto {
+        ProtoEventsWriter::register_fn(output.to_path_buf())(&mut manager)
+    } else {
+        XmlEventsWriter::register_fn(output.to_path_buf())(&mut manager)
+    }
+
+    let first_name = files[0]
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("Event file name is not valid unicode");
+    let input_extension = first_name
+        .strip_prefix("events.0.")
+        .expect("Event file of rank 0 must be named events.0.<format>");
+
+    read_partitioned_events(
+        &mut manager,
+        folder,
+        "events",
+        files.len() as u32,
+        input_extension,
+    )?;
+
+    if delete_input {
+        for file in &files {
+            std::fs::remove_file(file)
+                .unwrap_or_else(|error| panic!("Failed to delete {}: {error}", file.display()));
+        }
+        // Fails if other files are left, which then stay.
+        let _ = std::fs::remove_dir(folder);
+    }
+
+    info!("Finished merging events into {}", output.display());
     Ok(())
 }
 
@@ -535,7 +635,6 @@ mod test {
     };
     use crate::simulation::id;
     use crate::simulation::id::Id;
-    use crate::simulation::io::proto::proto_events::ProtoEventsWriter;
     use crate::simulation::scenario::Coordinate;
     use std::collections::BTreeMap;
 
@@ -773,5 +872,29 @@ mod test {
 
         let mut manager = EventsManager::new();
         read_events(&mut manager, &path).unwrap();
+    }
+
+    #[deterministic_id_test]
+    fn merge_event_folder_merges_and_deletes_the_inputs() {
+        let base = PathBuf::from("./test_output/simulation/events/utils/merge_event_folder");
+        let _ = std::fs::remove_dir_all(&base);
+        let input = base.join("input");
+        let reference = base.join("reference");
+        write_synthetic_events(&input, "xml.gz");
+        write_synthetic_events(&reference, "xml.gz");
+        let merged = base.join("merged.xml.zst");
+
+        merge_event_folder(&input, &merged, true).unwrap();
+
+        let (merged_events, _) = record(None, &|manager| read_events(manager, &merged).unwrap());
+        let (reference_events, _) = record(None, &|manager| {
+            read_partitioned_events(manager, &reference, "events", SYNTHETIC_PARTS, "xml.gz")
+                .unwrap()
+        });
+        assert_eq!(reference_events, merged_events);
+        for part in 0..SYNTHETIC_PARTS {
+            assert!(!input.join(format!("events.{part}.xml.gz")).exists());
+        }
+        assert!(input.join("ids.binpb").exists());
     }
 }

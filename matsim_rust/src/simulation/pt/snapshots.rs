@@ -27,10 +27,14 @@ pub struct TransitStopEvent {
     pub observation: StopObservation,
 }
 
+/// The id of a snapshot within an iteration: 0 is the forecast of the schedule, snapshot `k >= 1`
+/// has the bound `k * Δ`.
+pub type SnapshotId = u32;
+
 /// The changes of the forecast that snapshot `id` brings, see the [module](self) documentation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
-    pub id: u32,
+    pub id: SnapshotId,
     pub bound: SimTime,
     pub changes: Vec<(DepartureIndex, TripChange)>,
 }
@@ -42,7 +46,7 @@ pub struct SnapshotService {
     departures_by_vehicle: IntMap<Id<InternalVehicle>, DepartureIndex>,
     interval: Duration,
     /// The id of the next snapshot to close.
-    next_id: u32,
+    next_id: SnapshotId,
 }
 
 impl SnapshotService {

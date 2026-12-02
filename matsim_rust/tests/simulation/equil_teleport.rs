@@ -20,7 +20,7 @@ fn teleport_network_route() {
     controller.run();
     compare_event_folder(
         "./tests/resources/equil/expected_events_teleport_network_route",
-        output_dir.join("events"),
+        output_dir.join("output_events"),
     )
     .unwrap();
 }
@@ -41,7 +41,7 @@ fn teleport_generic_route() {
     controller.run();
     compare_event_folder(
         "./tests/resources/equil/expected_events_teleport_generic_route",
-        output_dir.join("events"),
+        output_dir.join("output_events"),
     )
     .unwrap();
 }
@@ -62,7 +62,7 @@ fn simulate_network_route() {
     controller.run();
     compare_event_folder(
         "./tests/resources/equil/expected_events_simulate_network_route",
-        output_dir.join("events"),
+        output_dir.join("output_events"),
     )
     .unwrap();
 }

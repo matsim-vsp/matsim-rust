@@ -1560,8 +1560,8 @@ dependencies = [
 
 [[package]]
 name = "matsim-schemas"
-version = "0.3.0"
-source = "git+https://github.com/matsim-org/matsim-schemas?tag=v0.3.0#fcd84024cf4ec54eba590335bc20b84808796ca0"
+version = "0.4.0"
+source = "git+https://github.com/matsim-org/matsim-schemas?tag=v0.4.0#34608c4ea3ac32ec17ccdd6fcacf729dcf309243"
 dependencies = [
  "prost",
  "prost-build",

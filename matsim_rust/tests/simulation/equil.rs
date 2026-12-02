@@ -1,6 +1,6 @@
 use macros::deterministic_id_test;
 use matsim_rust::external_services::routing::{
-    InternalRoutingRequest, InternalRoutingRequestPayload, InternalRoutingResponse,
+    InternalRoutingRequestPayload, InternalRoutingResponse, RoutingAdapterMessage,
 };
 use matsim_rust::external_services::{
     AdapterHandle, AdapterHandleBuilder, AsyncExecutor, ExternalServiceType, RequestAdapter,
@@ -57,7 +57,7 @@ fn equil_single_part_matches_expected_events() {
     controller.run();
     compare_event_folder(
         "./tests/resources/equil/expected_events",
-        output_dir.join("events"),
+        output_dir.join("output_events"),
     )
     .unwrap();
 }
@@ -78,7 +78,7 @@ fn equil_single_part_with_10_ticks_per_second_matches_expected_events() {
     controller.run();
     compare_event_folder(
         "./tests/resources/equil/expected_events_10_ticks",
-        output_dir.join("events"),
+        output_dir.join("output_events"),
     )
     .unwrap();
 }
@@ -96,7 +96,7 @@ fn equil_two_parts_matches_expected_events() {
     controller.run();
     compare_event_folder(
         "./tests/resources/equil/expected_events",
-        output_dir.join("events"),
+        output_dir.join("output_events"),
     )
     .unwrap();
 }
@@ -119,7 +119,7 @@ fn equil_two_parts_with_global_sync_matches_expected_events() {
     controller.run();
     compare_event_folder(
         "./tests/resources/equil/expected_events",
-        output_dir.join("events"),
+        output_dir.join("output_events"),
     )
     .unwrap();
 }
@@ -266,8 +266,8 @@ fn equil_adaptive_planning_two_parts_matches_expected_events() {
 #[derive(Default)]
 struct MockRoutingAdapterFactory {}
 
-impl RequestAdapterFactory<InternalRoutingRequest> for MockRoutingAdapterFactory {
-    async fn build(self) -> impl RequestAdapter<InternalRoutingRequest> {
+impl RequestAdapterFactory<RoutingAdapterMessage> for MockRoutingAdapterFactory {
+    async fn build(self) -> impl RequestAdapter<RoutingAdapterMessage> {
         MockRoutingAdapter::default()
     }
 }
@@ -277,8 +277,11 @@ struct MockRoutingAdapter {
     requests: Vec<InternalRoutingRequestPayload>,
 }
 
-impl RequestAdapter<InternalRoutingRequest> for MockRoutingAdapter {
-    fn on_request(&mut self, req: InternalRoutingRequest) {
+impl RequestAdapter<RoutingAdapterMessage> for MockRoutingAdapter {
+    fn on_request(&mut self, message: RoutingAdapterMessage) {
+        let RoutingAdapterMessage::Request(req) = message else {
+            return;
+        };
         self.requests.push(req.payload);
         req.response_tx
             .send(InternalRoutingResponse::default())
@@ -353,5 +356,5 @@ fn execute_adaptive(
         .build()
         .unwrap();
     controller.run();
-    compare_event_folder(expected_events, output_dir.join("events")).unwrap();
+    compare_event_folder(expected_events, output_dir.join("output_events")).unwrap();
 }

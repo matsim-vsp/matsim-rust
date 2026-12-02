@@ -3,6 +3,7 @@ use crate::generated::routing::routing_service_client::RoutingServiceClient;
 use crate::generated::routing::{Request, Response};
 use crate::simulation::config::Config;
 use crate::simulation::data_structures::RingIter;
+use crate::simulation::pt::snapshot_thread::TimetableMessage;
 use crate::simulation::scenario::Coordinate;
 use crate::simulation::scenario::population::{InternalActivity, InternalLeg, InternalPlanElement};
 use crate::simulation::time::SimTime;
@@ -13,6 +14,8 @@ use tokio::sync::oneshot::Sender;
 use tokio::task::JoinHandle;
 use tracing::info;
 use uuid::Uuid;
+
+pub mod timetable_adapter;
 
 pub struct RoutingServiceAdapter {
     clients: RingIter<RoutingServiceClient<tonic::transport::Channel>>,
@@ -25,7 +28,16 @@ pub struct InternalRoutingRequest {
     pub response_tx: Sender<InternalRoutingResponse>,
 }
 
-impl RequestToAdapter for InternalRoutingRequest {}
+/// What the routing adapter receives. Requests and timetable messages share one FIFO channel, so a
+/// request that a partition sent before its report for a snapshot reaches the adapter before the
+/// changes of that snapshot.
+#[derive(Debug)]
+pub enum RoutingAdapterMessage {
+    Request(InternalRoutingRequest),
+    Timetable(TimetableMessage),
+}
+
+impl RequestToAdapter for RoutingAdapterMessage {}
 
 #[derive(Debug, PartialEq, Builder)]
 pub struct InternalRoutingRequestPayload {
@@ -81,6 +93,8 @@ impl From<InternalRoutingRequestPayload> for Request {
             departure_time_ns: req.departure_time.as_nanos(),
             now_ns: req.now.as_nanos(),
             request_id: req.uuid.as_bytes().to_vec(),
+            // Without a version, the router routes on the schedule.
+            snapshot_version: None,
         }
     }
 }
@@ -163,8 +177,8 @@ impl RoutingServiceAdapterFactory {
     }
 }
 
-impl RequestAdapterFactory<InternalRoutingRequest> for RoutingServiceAdapterFactory {
-    async fn build(self) -> impl RequestAdapter<InternalRoutingRequest> {
+impl RequestAdapterFactory<RoutingAdapterMessage> for RoutingServiceAdapterFactory {
+    async fn build(self) -> impl RequestAdapter<RoutingAdapterMessage> {
         let mut res = Vec::new();
         for ip in self.ip {
             info!("Connecting to routing service at {}", ip);
@@ -195,8 +209,16 @@ impl RequestAdapterFactory<InternalRoutingRequest> for RoutingServiceAdapterFact
     }
 }
 
-impl RequestAdapter<InternalRoutingRequest> for RoutingServiceAdapter {
-    fn on_request(&mut self, internal_req: InternalRoutingRequest) {
+impl RequestAdapter<RoutingAdapterMessage> for RoutingServiceAdapter {
+    fn on_request(&mut self, message: RoutingAdapterMessage) {
+        let internal_req = match message {
+            RoutingAdapterMessage::Request(req) => req,
+            RoutingAdapterMessage::Timetable(message) => {
+                // The timetable stream to the routers does not exist yet.
+                tracing::debug!(?message, "Dropping timetable message");
+                return;
+            }
+        };
         let mut client = self.clients.next_cloned();
 
         tokio::spawn(async move {
