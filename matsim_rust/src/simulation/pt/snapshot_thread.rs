@@ -38,10 +38,19 @@ pub struct PartitionReportMessage {
 }
 
 /// The input of the snapshot thread.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum SnapshotInput {
     /// A new iteration starts; the thread starts again from snapshot 0.
-    IterationStart(u32),
+    ///
+    /// The thread hands [`TimetableMessage::IterationStart`] to its output and then sends `()` on
+    /// `response_sender`. The sender of this input waits for that before the mobsim starts, so that all
+    /// requests of the iteration reach the receiver of the output after its `IterationStart`.
+    IterationStart {
+        /// The iteration that starts.
+        iteration: u32,
+        /// Receives `()` once `IterationStart` has been handed to the output.
+        response_sender: Sender<()>,
+    },
     /// A report of a partition.
     Report(PartitionReportMessage),
 }
@@ -266,7 +275,10 @@ fn spawn_snapshot_thread(
             let mut current: Option<Iteration> = None;
             while let Ok(input) = receiver.recv() {
                 match input {
-                    SnapshotInput::IterationStart(id) => {
+                    SnapshotInput::IterationStart {
+                        iteration: id,
+                        response_sender,
+                    } => {
                         if let Some(previous) = &current {
                             previous.statistics.log(previous.id);
                             assert!(
@@ -285,6 +297,9 @@ fn spawn_snapshot_thread(
                             statistics: Statistics::default(),
                         });
                         send_timetable_fn(TimetableMessage::IterationStart(id));
+                        // The listener of the controller waits for this and has the mobsim
+                        // start only afterwards. It is gone only if the controller panicked.
+                        response_sender.send(()).unwrap();
                     }
                     SnapshotInput::Report(report) => {
                         let iteration = current
@@ -338,6 +353,10 @@ impl SnapshotThread {
 /// snapshot 0 once when the thread starts, then an `IterationStart` before each mobsim and the
 /// changes of each snapshot. Requires schedule-based
 /// transit; the extension panics otherwise. The thread starts when the controller is built.
+///
+/// The mobsim of an iteration starts only once its `IterationStart` has been handed to `output`:
+/// the listener at `BeforeMobsim` waits for the snapshot thread. So all requests of the
+/// iteration, which the workers send to the routers' adapter directly, name a version of it.
 pub fn timetable_snapshots(
     interval: Duration,
     send_timetable_fn: impl FnMut(TimetableMessage) + Send + 'static,
@@ -373,7 +392,7 @@ pub fn timetable_snapshots(
             let sender = sender.clone();
             extension.worker_listeners.insert(
                 rank,
-                vec![Box::new(move |events, mobsim, _partition, _migration| {
+                vec![Box::new(move |events, mobsim, _, _| {
                     let collector = Rc::new(RefCell::new(TransitStopEventHandler::new(
                         rank, interval, sender,
                     )));
@@ -388,9 +407,16 @@ pub fn timetable_snapshots(
             .push(Box::new(move |controller| {
                 controller.on_event(move |event| {
                     if let ControllerEvent::BeforeMobsim(_) = &event.payload {
+                        let (response_sender, acknowledgement) = mpsc::channel();
                         sender
-                            .send(SnapshotInput::IterationStart(event.meta.iteration))
-                            .expect("The snapshot thread has ended, probably after a panic.");
+                            .send(SnapshotInput::IterationStart {
+                                iteration: event.meta.iteration,
+                                response_sender,
+                            })
+                            .unwrap();
+                        // Returning starts the workers, so wait until the routers know the
+                        // iteration.
+                        acknowledgement.recv().unwrap();
                     }
                 });
             }));
