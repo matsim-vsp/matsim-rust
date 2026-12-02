@@ -1,6 +1,6 @@
 use crate::simulation::agents::agent::ActivityAgent;
 use crate::simulation::agents::agent_logic::{
-    AdaptivePlanBasedSimulationLogic, PlanBasedSimulationLogic,
+    AdaptivePlanBasedSimulationLogic, InVehicleRerouting, PlanBasedSimulationLogic,
 };
 use crate::simulation::id::Id;
 use crate::simulation::pt::driver::{PlannedStart, WaitingDriver};
@@ -84,7 +84,15 @@ impl AgentSource for PopulationAgentSource {
     }
 }
 
-pub struct PreplanningHorizonAgentSource;
+/// Creates the persons of the population as agents that request routes from an external router
+/// before the trips of a plan with a preplanning horizon. With `in_vehicle_rerouting`, every
+/// person gets that logic and its pt passengers also reroute in their vehicle before a transfer
+/// that they will likely miss; the pre-trip requests stay restricted to activities with a
+/// preplanning horizon.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PreplanningHorizonAgentSource {
+    pub in_vehicle_rerouting: Option<InVehicleRerouting>,
+}
 
 impl AgentSource for PreplanningHorizonAgentSource {
     fn create_agents(
@@ -99,7 +107,11 @@ impl AgentSource for PreplanningHorizonAgentSource {
             let plan = person.selected_plan().unwrap_or_else(|| {
                 panic!("Plan does not exist for person with id: {}", id.external())
             });
-            let agent = if AdaptivePlanBasedSimulationLogic::applies_to(plan) {
+            let agent = if let Some(setting) = self.in_vehicle_rerouting {
+                AdaptivePlanBasedSimulationLogic::new_agent_with_in_vehicle_rerouting(
+                    person, setting,
+                )
+            } else if AdaptivePlanBasedSimulationLogic::applies_to(plan) {
                 AdaptivePlanBasedSimulationLogic::new_agent(person)
             } else {
                 // Persons without a rolling horizon follow their selected plan.

@@ -159,6 +159,10 @@ impl TransitVehicle {
         &self.passengers
     }
 
+    pub fn passengers_mut(&mut self) -> &mut [PassengerAgent] {
+        &mut self.passengers
+    }
+
     pub fn add_passenger(&mut self, passenger: PassengerAgent) {
         self.passengers.push(passenger);
     }

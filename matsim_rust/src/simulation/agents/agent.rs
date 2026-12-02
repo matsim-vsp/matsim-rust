@@ -3,6 +3,7 @@ use crate::simulation::agents::SimulationAgentLogic;
 use crate::simulation::controller::ThreadLocalComputationalEnvironment;
 use crate::simulation::id::Id;
 use crate::simulation::pt::schedule::DepartureSequenceInRoute;
+use crate::simulation::pt::time_rules::StopTimes;
 use crate::simulation::scenario::Coordinate;
 use crate::simulation::scenario::network::Link;
 use crate::simulation::scenario::population::{InternalPerson, InternalPlan};
@@ -197,6 +198,27 @@ pub trait PassengerLogic: LegLogic {
     ) -> bool;
     /// The agent has left the vehicle at the stop where it alighted.
     fn notify_left_vehicle(&mut self, now: SimTime);
+    /// The vehicle of the agent departs from a stop; the agent stays in it at least to the next
+    /// stop. Does nothing by default.
+    fn notify_vehicle_departed(
+        &mut self,
+        _comp_env: &mut ThreadLocalComputationalEnvironment,
+        _departure: &VehicleDeparture,
+    ) {
+    }
+}
+
+/// What a passenger can observe when its vehicle departs from a stop: the actual departure and the
+/// times it can expect at the stops still to come (see `expected_times_after_departure`).
+pub struct VehicleDeparture<'a> {
+    /// The stop that the vehicle departs from.
+    pub stop: &'a Id<TransitStopFacility>,
+    /// The actual departure.
+    pub time: SimTime,
+    /// The stops still to come, in order.
+    pub upcoming_stops: &'a [Id<TransitStopFacility>],
+    /// The expected times at `upcoming_stops`, one per stop.
+    pub expected: &'a [StopTimes],
 }
 
 /// The final phase. A stuck agent receives no further calls and is materialized after mobsim.

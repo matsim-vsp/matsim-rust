@@ -2,12 +2,15 @@
 //! a preplanning horizon send routing requests that name a timetable version, and the drivers
 //! carry out the stop delays of the departures' `delays` attribute. `--interval` is passed to both
 //! the snapshots and the adapter, so there is only one place to set it and the two cannot differ.
+//! With `--in-vehicle-rerouting`, pt passengers also ask the routers for the rest of their trip in
+//! their vehicle when they will likely miss a planned transfer.
 
 use clap::Parser;
 use matsim_rust::external_services::routing::timetable_adapter::{
     TimetableRoutingAdapterFactory, send_timetable_fn,
 };
 use matsim_rust::external_services::{AdapterHandleBuilder, AsyncExecutor, ExternalServiceType};
+use matsim_rust::simulation::agents::agent_logic::InVehicleRerouting;
 use matsim_rust::simulation::build_info::GIT_VERSION;
 use matsim_rust::simulation::config::Config;
 use matsim_rust::simulation::controller::ExternalServices;
@@ -37,10 +40,15 @@ struct TimetableRoutingCommandLineArgs {
     /// Time in seconds by which information about the timetable reaches the router.
     #[clap(long)]
     information_delay: u64,
-    /// Preplanning horizon of pt trips in seconds. Without it, no person sends routing requests
-    /// and only the timetable stream runs.
+    /// Preplanning horizon of pt trips in seconds. Without it, no person asks before its trips.
+    /// Without it and without `--in-vehicle-rerouting`, no person sends routing requests and only
+    /// the timetable stream runs.
     #[clap(long)]
     horizon: Option<u32>,
+    /// pt passengers ask the routers in their vehicle for the rest of their trip when they will
+    /// likely miss a planned transfer, with the information delay of `--information-delay`.
+    #[clap(long)]
+    in_vehicle_rerouting: bool,
     #[clap(flatten)]
     delegate: matsim_rust::simulation::config::CommandLineArgs,
 }
@@ -92,8 +100,16 @@ fn main() {
     }
 
     let (extension, snapshots) = timetable_snapshots(interval, send_timetable_fn(send));
+    let agent_source = if args.in_vehicle_rerouting {
+        info!("pt passengers reroute in their vehicle, information delay {information_delay:?}.");
+        PreplanningHorizonAgentSource {
+            in_vehicle_rerouting: Some(InVehicleRerouting { information_delay }),
+        }
+    } else {
+        PreplanningHorizonAgentSource::default()
+    };
     ControllerBuilder::default_with_scenario(scenario)
-        .agent_sources(vec![Arc::new(PreplanningHorizonAgentSource)])
+        .agent_sources(vec![Arc::new(agent_source)])
         .add_agent_source(StopDelayDriverAgentSource)
         .extension(extension)
         .external_services(services)
