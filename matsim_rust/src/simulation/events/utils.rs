@@ -256,9 +256,27 @@ pub fn convert_proto_to_xml_events(
     Ok(())
 }
 
+/// `path` as an absolute path without symbolic links. The file need not exist, but its directory.
+fn resolve_output(path: &Path) -> PathBuf {
+    if path.exists() {
+        return std::fs::canonicalize(path)
+            .unwrap_or_else(|error| panic!("Failed to resolve {}: {error}", path.display()));
+    }
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let parent = std::fs::canonicalize(parent)
+        .unwrap_or_else(|error| panic!("Failed to resolve {}: {error}", parent.display()));
+    parent.join(path.file_name().expect("The output must name a file."))
+}
+
 /// Merges the files `events.<rank>.<format>` in `folder` by time into the single file `output`, whose
 /// format follows its extension. Reading protobuf events needs the ids loaded. With `delete_input`, the
 /// files of the ranks are deleted afterwards, and `folder` too if it is empty then.
+///
+/// Panics if `output` is one of the event files in `folder`, also under another path, since writing
+/// it would truncate the input.
 pub fn merge_event_folder(
     folder: impl AsRef<Path>,
     output: impl AsRef<Path>,
@@ -272,25 +290,41 @@ pub fn merge_event_folder(
         output.display()
     );
 
-    // Choose the writer before reading, so that an unsupported output fails early.
-    let mut manager = EventsManager::new();
+    // Decide the format before reading, so that an unsupported output fails early.
     let output_extension = output.extension().ok_or(FileTypeError::NotGiven)?;
-    match output_extension
+    let is_proto = match output_extension
         .to_str()
         .map(|s| s.to_ascii_lowercase())
         .as_deref()
     {
-        Some("binpb") | Some("pbf") => {
-            ProtoEventsWriter::register_fn(output.to_path_buf())(&mut manager)
-        }
-        Some("xml") | Some("gz") | Some("zst") => {
-            XmlEventsWriter::register_fn(output.to_path_buf())(&mut manager)
-        }
+        Some("binpb") | Some("pbf") => true,
+        Some("xml") | Some("gz") | Some("zst") => false,
         Some(other) => return Err(FileTypeError::Unimplemented(other.to_string())),
         None => return Err(FileTypeError::NotValidUnicode),
-    }
+    };
 
     let files = comparison::event_files_in_folder(folder);
+    // Registering the writer creates `output` and truncates it, which must not hit an input.
+    let resolved_output = resolve_output(output);
+    for file in &files {
+        let resolved_input = std::fs::canonicalize(file)
+            .unwrap_or_else(|error| panic!("Failed to resolve {}: {error}", file.display()));
+        assert_ne!(
+            resolved_input,
+            resolved_output,
+            "The output {} is one of the event files in {}.",
+            output.display(),
+            folder.display()
+        );
+    }
+
+    let mut manager = EventsManager::new();
+    if is_proto {
+        ProtoEventsWriter::register_fn(output.to_path_buf())(&mut manager)
+    } else {
+        XmlEventsWriter::register_fn(output.to_path_buf())(&mut manager)
+    }
+
     let first_name = files[0]
         .file_name()
         .and_then(|name| name.to_str())
