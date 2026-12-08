@@ -3,14 +3,15 @@
 //! carry out the stop delays of the departures' `delays` attribute. `--interval` is passed to both
 //! the snapshots and the adapter, so there is only one place to set it and the two cannot differ.
 //! With `--in-vehicle-rerouting`, pt passengers also ask the routers for the rest of their trip in
-//! their vehicle when they will likely miss a planned transfer.
+//! their vehicle when they will likely miss a planned transfer. With `--early-requests`, agents ask for
+//! the trip after their next activity when they leave the current one, if they will arrive late.
 
 use clap::Parser;
 use matsim_rust::external_services::routing::timetable_adapter::{
     TimetableRoutingAdapterFactory, send_timetable_fn,
 };
 use matsim_rust::external_services::{AdapterHandleBuilder, AsyncExecutor, ExternalServiceType};
-use matsim_rust::simulation::agents::agent_logic::InVehicleRerouting;
+use matsim_rust::simulation::agents::agent_logic::{EarlyRequests, InVehicleRerouting};
 use matsim_rust::simulation::build_info::GIT_VERSION;
 use matsim_rust::simulation::config::Config;
 use matsim_rust::simulation::controller::ExternalServices;
@@ -49,6 +50,11 @@ struct TimetableRoutingCommandLineArgs {
     /// likely miss a planned transfer, with the information delay of `--information-delay`.
     #[clap(long)]
     in_vehicle_rerouting: bool,
+    /// Agents ask for the trip after their next activity when they leave the current one if they will arrive after
+    /// its wake-up, and adopt the answer if they depart at most this many seconds after the predicted departure
+    /// (see `EarlyRequests`). Needs `--horizon` to have an effect.
+    #[clap(long)]
+    early_requests: Option<u64>,
     #[clap(flatten)]
     delegate: matsim_rust::simulation::config::CommandLineArgs,
 }
@@ -100,13 +106,19 @@ fn main() {
     }
 
     let (extension, snapshots) = timetable_snapshots(interval, send_timetable_fn(send));
-    let agent_source = if args.in_vehicle_rerouting {
+    let in_vehicle_rerouting = args.in_vehicle_rerouting.then(|| {
         info!("pt passengers reroute in their vehicle, information delay {information_delay:?}.");
-        PreplanningHorizonAgentSource {
-            in_vehicle_rerouting: Some(InVehicleRerouting { information_delay }),
+        InVehicleRerouting { information_delay }
+    });
+    let early_requests = args.early_requests.map(|tolerance| {
+        info!("agents ask early, tolerance {tolerance} s.");
+        EarlyRequests {
+            tolerance: Duration::from_secs(tolerance),
         }
-    } else {
-        PreplanningHorizonAgentSource::default()
+    });
+    let agent_source = PreplanningHorizonAgentSource {
+        in_vehicle_rerouting,
+        early_requests,
     };
     ControllerBuilder::default_with_scenario(scenario)
         .agent_sources(vec![Arc::new(agent_source)])

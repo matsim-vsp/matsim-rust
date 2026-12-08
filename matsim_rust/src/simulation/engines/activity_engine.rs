@@ -212,9 +212,9 @@ mod tests {
     };
     use crate::simulation::Identifiable;
     use crate::simulation::agents::SimulationAgentLogic;
-    use crate::simulation::agents::agent::{ActivityAgent, ActivityLogic, NextPhase};
+    use crate::simulation::agents::agent::{ActivityAgent, ActivityLogic, LegAgent, NextPhase};
     use crate::simulation::agents::agent_logic::{
-        AdaptivePlanBasedSimulationLogic, PlanBasedSimulationLogic,
+        AdaptivePlanBasedSimulationLogic, EarlyRequests, PlanBasedSimulationLogic,
     };
     use crate::simulation::config::Config;
     use crate::simulation::controller::{
@@ -228,7 +228,7 @@ mod tests {
     use crate::simulation::scenario::network::Link;
     use crate::simulation::scenario::population::{
         InternalActivity, InternalGenericRoute, InternalLeg, InternalPerson, InternalPlan,
-        InternalPlanElement, InternalRoute,
+        InternalPlanElement, InternalRoute, PREPLANNING_HORIZON,
     };
     use crate::simulation::scenario::{Coordinate, ScenarioCore};
     use crate::simulation::time::SimTime;
@@ -609,6 +609,108 @@ mod tests {
         assert_eq!(next_act.act_type, Id::get_from_ext("work"));
         assert_eq!(next_act.link_id, Some(Id::get_from_ext("end")));
         assert_eq!(elements[1].as_leg().unwrap().mode, Id::get_from_ext("mode"));
+    }
+
+    // The agent asks for the trip after "work" when it leaves "home" at 10, because the answer for its
+    // first trip (20 s instead of the planned 1 s) lets it arrive at 30, after the wake-up of "work"
+    // (end 15 minus the horizon 5). It arrives at 31.
+    // Returns the (departure time, now) of the requests.
+    fn early_request_run(tolerance_secs: u64) -> (Vec<(SimTime, SimTime)>, LegAgent) {
+        Id::<String>::create("new_mode");
+        let (env, mut recv) = routing_env(ScenarioCore::default());
+        let handle = std::thread::spawn(move || {
+            let mut requests = vec![];
+            while let Some(message) = recv.blocking_recv() {
+                let RoutingAdapterMessage::Request(request) = message else {
+                    panic!("unexpected timetable message");
+                };
+                let payload = &request.payload;
+                requests.push((payload.departure_time, payload.now));
+                let mut leg = new_leg();
+                leg.trav_time = Some(Duration::from_secs(20));
+                // A dropped early answer has no receiver any more, as in the routing adapter.
+                let _ = request.response_tx.send(InternalRoutingResponse {
+                    elements: vec![InternalPlanElement::Leg(leg)],
+                    request_id: payload.uuid,
+                });
+            }
+            requests
+        });
+
+        let mut plan = InternalPlan::default();
+        for (act_type, link, end) in [("home", "start", 10), ("work", "end", 15)] {
+            let mut activity = InternalActivity::new(
+                Some(Coordinate::default()),
+                act_type,
+                Id::create(link),
+                None,
+                Some(SimTime::from_secs(end)),
+                None,
+            );
+            activity.attributes.add(PREPLANNING_HORIZON, 5);
+            plan.add_act(activity);
+            plan.add_leg(InternalLeg::new(
+                InternalRoute::Generic(InternalGenericRoute::new(
+                    Id::create("start"),
+                    Id::create("end"),
+                    None,
+                    None,
+                    None,
+                )),
+                "mode",
+                "mode",
+                Duration::from_secs(1),
+                None,
+            ));
+        }
+        plan.add_act(InternalActivity::new(
+            Some(Coordinate::default()),
+            "home",
+            Id::create("start"),
+            None,
+            None,
+            None,
+        ));
+
+        let tolerance = Duration::from_secs(tolerance_secs);
+        let agent = AdaptivePlanBasedSimulationLogic::new_agent_with(
+            InternalPerson::new(Id::create("1"), plan),
+            None,
+            Some(EarlyRequests { tolerance }),
+        );
+        let mut engine = create_engine(vec![agent], env);
+        assert!(engine.do_step(0, vec![]).is_empty());
+        assert!(engine.do_step(5, vec![]).is_empty());
+        let agent = engine.do_step(10, vec![]).pop().unwrap();
+        let leg = agent
+            .finish_activity(SimTime::from_secs(10))
+            .expect_leg()
+            .finish_leg(SimTime::from_secs(31))
+            .expect_activity();
+        let leg = engine
+            .do_step(31, vec![leg])
+            .pop()
+            .unwrap()
+            .finish_activity(SimTime::from_secs(31))
+            .expect_leg();
+        drop(engine);
+        (handle.join().unwrap(), leg)
+    }
+
+    #[deterministic_id_test]
+    fn an_agent_asks_early_for_the_trip_after_a_late_arrival() {
+        let (requests, leg) = early_request_run(5);
+        let secs = |d, n| (SimTime::from_secs(d), SimTime::from_secs(n));
+        assert_eq!(requests, [secs(10, 5), secs(30, 10)]);
+        // The early answer is the leg of the trip after "work".
+        assert_eq!(leg.mode(), &Id::get_from_ext("new_mode"));
+    }
+
+    #[deterministic_id_test]
+    fn an_early_answer_outside_the_tolerance_is_dropped() {
+        let (requests, _) = early_request_run(0);
+        let secs = |d, n| (SimTime::from_secs(d), SimTime::from_secs(n));
+        assert_eq!(requests, [secs(10, 5), secs(30, 10), secs(31, 31)]);
     }
 
     fn routing_env(

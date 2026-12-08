@@ -1,6 +1,6 @@
 use crate::simulation::agents::agent::ActivityAgent;
 use crate::simulation::agents::agent_logic::{
-    AdaptivePlanBasedSimulationLogic, InVehicleRerouting, PlanBasedSimulationLogic,
+    AdaptivePlanBasedSimulationLogic, EarlyRequests, InVehicleRerouting, PlanBasedSimulationLogic,
 };
 use crate::simulation::id::Id;
 use crate::simulation::pt::driver::{PlannedStart, WaitingDriver};
@@ -88,10 +88,14 @@ impl AgentSource for PopulationAgentSource {
 /// before the trips of a plan with a preplanning horizon. With `in_vehicle_rerouting`, every
 /// person gets that logic and its pt passengers also reroute in their vehicle before a transfer
 /// that they will likely miss; the pre-trip requests stay restricted to activities with a
-/// preplanning horizon.
+/// preplanning horizon. With `early_requests`, the adaptive agents also ask early, see
+/// [`EarlyRequests`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PreplanningHorizonAgentSource {
     pub in_vehicle_rerouting: Option<InVehicleRerouting>,
+    /// With it, the adaptive agents ask early, see [`EarlyRequests`]. It does not give the adaptive
+    /// logic to persons without a preplanning horizon.
+    pub early_requests: Option<EarlyRequests>,
 }
 
 impl AgentSource for PreplanningHorizonAgentSource {
@@ -107,12 +111,14 @@ impl AgentSource for PreplanningHorizonAgentSource {
             let plan = person.selected_plan().unwrap_or_else(|| {
                 panic!("Plan does not exist for person with id: {}", id.external())
             });
-            let agent = if let Some(setting) = self.in_vehicle_rerouting {
-                AdaptivePlanBasedSimulationLogic::new_agent_with_in_vehicle_rerouting(
-                    person, setting,
+            let agent = if self.in_vehicle_rerouting.is_some()
+                || AdaptivePlanBasedSimulationLogic::applies_to(plan)
+            {
+                AdaptivePlanBasedSimulationLogic::new_agent_with(
+                    person,
+                    self.in_vehicle_rerouting,
+                    self.early_requests,
                 )
-            } else if AdaptivePlanBasedSimulationLogic::applies_to(plan) {
-                AdaptivePlanBasedSimulationLogic::new_agent(person)
             } else {
                 // Persons without a rolling horizon follow their selected plan.
                 PlanBasedSimulationLogic::new_agent(person)

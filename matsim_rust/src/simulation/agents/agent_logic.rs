@@ -25,6 +25,7 @@ use crate::simulation::scenario::trip_structure_utils::{
 use crate::simulation::scenario::vehicles::InternalVehicle;
 use crate::simulation::scenario::{Coordinate, ScenarioCore};
 use crate::simulation::time::SimTime;
+use crate::simulation::time::time_interpretation::TimeInterpretation;
 use std::fmt::{Debug, Formatter};
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
@@ -66,6 +67,11 @@ pub struct AdaptivePlanBasedSimulationLogic {
     // The plan element index of the pt leg that has asked for a rerouting in its vehicle, so that a
     // leg asks at most once. Later pt legs have other indices.
     asked_pt_leg: Option<usize>,
+    early_requests: Option<EarlyRequests>,
+    // The receiver of the request for the trip after the next activity that the agent sent when it
+    // left the current activity, and the departure that the request names, see `ask_early`. It is
+    // adopted or dropped when the agent arrives at the next activity, see `notify_started`.
+    early_answer: Option<(Receiver<InternalRoutingResponse>, SimTime)>,
 }
 
 impl Debug for AdaptivePlanBasedSimulationLogic {
@@ -76,6 +82,8 @@ impl Debug for AdaptivePlanBasedSimulationLogic {
             .field("in_vehicle_rerouting", &self.in_vehicle_rerouting)
             .field("transfer_receiver", &self.transfer_receiver.is_some())
             .field("asked_pt_leg", &self.asked_pt_leg)
+            .field("early_requests", &self.early_requests)
+            .field("early_answer", &self.early_answer.is_some())
             .finish()
     }
 }
@@ -88,6 +96,20 @@ pub struct InVehicleRerouting {
     /// g, the time by which information reaches the router. It must equal the information delay of
     /// the routing adapter, so that the router knows the delays that the passenger knows.
     pub information_delay: Duration,
+}
+
+/// The setting of agents who ask for the trip after their next activity already when they leave the
+/// current one, if they will arrive at the next activity after its wake-up (planned end minus the
+/// preplanning horizon). The request names the predicted departure D. The agent adopts the answer if
+/// it actually departs at D' with D <= D' <= D + tolerance, otherwise it drops the answer and asks as
+/// without this setting. The bound is one-sided because waiting at D' >= D never waits for a
+/// timetable snapshot that the simulation has not completed yet: the snapshot of the request ends at
+/// D - g <= D' (g the information delay), for any g and snapshot interval.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EarlyRequests {
+    /// The latest actual departure, as the excess over the predicted one, for which the early
+    /// answer is adopted.
+    pub tolerance: Duration,
 }
 
 impl Identifiable<InternalPerson> for PlanBasedSimulationLogic {
@@ -484,6 +506,18 @@ impl AdaptivePlanBasedSimulationLogic {
         Box::new(Self::new(person))
     }
 
+    /// Creates an agent like [`Self::new_agent`] with the given settings.
+    pub fn new_agent_with(
+        person: InternalPerson,
+        in_vehicle_rerouting: Option<InVehicleRerouting>,
+        early_requests: Option<EarlyRequests>,
+    ) -> ActivityAgent {
+        let mut agent = Self::new(person);
+        agent.in_vehicle_rerouting = in_vehicle_rerouting;
+        agent.early_requests = early_requests;
+        Box::new(agent)
+    }
+
     /// Creates an agent like [`Self::new_agent`] that also reroutes in its vehicle before a
     /// transfer that it will likely miss, see [`InVehicleRerouting`].
     pub fn new_agent_with_in_vehicle_rerouting(
@@ -503,7 +537,13 @@ impl AdaptivePlanBasedSimulationLogic {
             in_vehicle_rerouting: None,
             transfer_receiver: None,
             asked_pt_leg: None,
+            early_requests: None,
+            early_answer: None,
         }
+    }
+
+    fn tolerance(&self) -> Duration {
+        self.early_requests.map_or(Duration::ZERO, |e| e.tolerance)
     }
 
     // Decides both whether the agent wants a wake-up and whether it reacts to one. If these two
@@ -540,18 +580,33 @@ impl AdaptivePlanBasedSimulationLogic {
         departure_time: SimTime,
         now: SimTime,
     ) {
-        let trip_span = find_trip_span_starting_at_activity_default(
-            self.delegate.elements(),
+        self.route_receiver = Some(self.request_trip_from(
+            comp_env,
             self.delegate.curr_plan_element,
-        )
-        .unwrap_or_else(|| {
-            panic!(
-                "No trip found for agent {:?} at plan element {:?} at time {:?}",
-                self.delegate.id(),
-                self.delegate.curr_plan_element,
-                now
-            )
-        });
+            departure_time,
+            now,
+        ));
+    }
+
+    /// Sends the request for the trip that starts at the activity at `origin_index` and returns
+    /// the receiver of the answer.
+    fn request_trip_from(
+        &self,
+        comp_env: &mut ThreadLocalComputationalEnvironment,
+        origin_index: usize,
+        departure_time: SimTime,
+        now: SimTime,
+    ) -> Receiver<InternalRoutingResponse> {
+        let trip_span =
+            find_trip_span_starting_at_activity_default(self.delegate.elements(), origin_index)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "No trip found for agent {:?} at plan element {:?} at time {:?}",
+                        self.delegate.id(),
+                        origin_index,
+                        now
+                    )
+                });
 
         let plan_elements = self.delegate.elements();
         let origin = trip_span.origin(plan_elements);
@@ -570,8 +625,56 @@ impl AdaptivePlanBasedSimulationLogic {
         let from = routing_location(scenario_core, origin, &mode);
         let to = routing_location(scenario_core, destination, &mode);
 
-        self.route_receiver =
-            Some(self.send_routing_request(comp_env, from, to, mode, departure_time, now));
+        self.send_routing_request(comp_env, from, to, mode, departure_time, now)
+    }
+
+    /// Called when the agent leaves an activity: asks for the trip after the next activity right
+    /// away if the agent will arrive there after its wake-up, see [`EarlyRequests`].
+    ///
+    /// Plan: a1 (current act) - t1 (next trip) - a2 (next act) - t2 - ...
+    #[tracing::instrument(level = "trace", skip(self, comp_env), fields(person_id = self.delegate.id().external()))]
+    fn ask_early(&mut self, comp_env: &mut ThreadLocalComputationalEnvironment, now: SimTime) {
+        let elements = self.delegate.elements();
+        let Some(span) =
+            find_trip_span_starting_at_activity_default(elements, self.delegate.curr_plan_element)
+        else {
+            // Return if a1 is last act.
+            return;
+        };
+
+        let next_act = span.destination(elements);
+        let Some(horizon) = next_act.attributes.get::<u32>(PREPLANNING_HORIZON) else {
+            // Return if a2 doesn't have a preplanning horizon.
+            return;
+        };
+
+        if !elements
+            .get(span.destination_index() + 1)
+            .is_some_and(|element| element.as_leg().is_some())
+        {
+            // Return if a2 is last act.
+            return;
+        }
+
+        let Some(arrival) =
+            TimeInterpretation::decide_on_elements_end_time(span.trip_elements(elements), &now)
+        else {
+            // Return if a leg of t1 has no planned travel time.
+            return;
+        };
+
+        // As in the mobsim, a2 ends at its planned end, but not before the agent arrives.
+        let Some(departure) = TimeInterpretation::decide_on_activity_end_time(next_act, &arrival)
+            .map(|end| end.max(arrival))
+        else {
+            // Return if a2 has neither an end time nor a duration.
+            return;
+        };
+        if departure.saturating_sub(Duration::from_secs(horizon as u64)) < arrival {
+            let receiver =
+                self.request_trip_from(comp_env, span.destination_index(), departure, now);
+            self.early_answer = Some((receiver, departure));
+        }
     }
 
     /// Sends a request for a route between two `(link, coordinate)` locations to the routing
@@ -822,6 +925,21 @@ impl ActivityLogic for AdaptivePlanBasedSimulationLogic {
     // The adaptive logic reacts first and then lets the plan logic handle the same callback.
     fn notify_started(&mut self, comp_env: &mut ThreadLocalComputationalEnvironment, now: SimTime) {
         self.delegate.notify_started(comp_env, now);
+        if self.delegate.curr_act().is_interaction() {
+            return;
+        }
+        if let Some((receiver, predicted_end_time)) = self.early_answer.take() {
+            let actual_end_time = self.delegate.activity_end_time.unwrap().max(now);
+
+            // Assume: predicted <= actual <= predicted + tolerance.
+            if predicted_end_time <= actual_end_time
+                && actual_end_time <= predicted_end_time.saturating_add(self.tolerance())
+            {
+                self.route_receiver = Some(receiver);
+            }
+            // Otherwise the receiver is dropped and the wake-up asks again. Note that this still might lead to blocking requests
+            // if the predicted end time was worse than tolerance.
+        }
     }
     fn notify_wakeup(
         &mut self,
@@ -839,6 +957,9 @@ impl ActivityLogic for AdaptivePlanBasedSimulationLogic {
     ) {
         self.replace_route(now);
         self.delegate.notify_finished(comp_env, now);
+        if self.early_requests.is_some() && !self.delegate.curr_act().is_interaction() {
+            self.ask_early(comp_env, now);
+        }
     }
     fn finish_activity(mut self: Box<Self>, now: SimTime) -> NextPhase {
         if self.delegate.advance(now) {
