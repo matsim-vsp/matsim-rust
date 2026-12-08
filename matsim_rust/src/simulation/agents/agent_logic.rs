@@ -288,7 +288,12 @@ impl ActivityLogic for PlanBasedSimulationLogic {
         _now: SimTime,
     ) {
     }
-    fn notify_finished(&mut self, _now: SimTime) {}
+    fn notify_finished(
+        &mut self,
+        _comp_env: &mut ThreadLocalComputationalEnvironment,
+        _now: SimTime,
+    ) {
+    }
     fn finish_activity(mut self: Box<Self>, now: SimTime) -> NextPhase {
         if self.advance(now) {
             NextPhase::Leg(self)
@@ -399,7 +404,11 @@ impl TeleportationLogic for PlanBasedSimulationLogic {
             }
         })
     }
-    fn notify_begin_teleportation(&mut self, _now: SimTime) {
+    fn notify_begin_teleportation(
+        &mut self,
+        _comp_env: &mut ThreadLocalComputationalEnvironment,
+        _now: SimTime,
+    ) {
         self.set_curr_route_element_to_last();
     }
 }
@@ -433,7 +442,11 @@ impl PassengerLogic for PlanBasedSimulationLogic {
     ) -> bool {
         *stop == self.pt_description().egress_facility_id
     }
-    fn notify_left_vehicle(&mut self, _now: SimTime) {
+    fn notify_left_vehicle(
+        &mut self,
+        _comp_env: &mut ThreadLocalComputationalEnvironment,
+        _now: SimTime,
+    ) {
         // As for teleported legs, the agent is now at the end of its route.
         self.set_curr_route_element_to_last();
     }
@@ -819,9 +832,13 @@ impl ActivityLogic for AdaptivePlanBasedSimulationLogic {
         self.react_to_woke_up(comp_env, end_time, now);
         self.delegate.notify_wakeup(comp_env, end_time, now);
     }
-    fn notify_finished(&mut self, now: SimTime) {
+    fn notify_finished(
+        &mut self,
+        comp_env: &mut ThreadLocalComputationalEnvironment,
+        now: SimTime,
+    ) {
         self.replace_route(now);
-        self.delegate.notify_finished(now);
+        self.delegate.notify_finished(comp_env, now);
     }
     fn finish_activity(mut self: Box<Self>, now: SimTime) -> NextPhase {
         if self.delegate.advance(now) {
@@ -907,8 +924,12 @@ impl TeleportationLogic for AdaptivePlanBasedSimulationLogic {
     fn transit(&self) -> Option<TransitTeleportation<'_>> {
         self.delegate.transit()
     }
-    fn notify_begin_teleportation(&mut self, now: SimTime) {
-        self.delegate.notify_begin_teleportation(now);
+    fn notify_begin_teleportation(
+        &mut self,
+        comp_env: &mut ThreadLocalComputationalEnvironment,
+        now: SimTime,
+    ) {
+        self.delegate.notify_begin_teleportation(comp_env, now);
     }
 }
 
@@ -948,8 +969,12 @@ impl PassengerLogic for AdaptivePlanBasedSimulationLogic {
         }
         alight
     }
-    fn notify_left_vehicle(&mut self, now: SimTime) {
-        self.delegate.notify_left_vehicle(now);
+    fn notify_left_vehicle(
+        &mut self,
+        comp_env: &mut ThreadLocalComputationalEnvironment,
+        now: SimTime,
+    ) {
+        self.delegate.notify_left_vehicle(comp_env, now);
     }
 
     /// A passenger who will likely miss its planned transfer asks the router for the rest of its
@@ -1226,7 +1251,7 @@ mod tests {
                 SimTime::from_secs(10)
             );
             assert_eq!(activity.next_wakeup(SimTime::default()), None);
-            agent.notify_finished(SimTime::from_secs(10));
+            agent.notify_finished(&mut Default::default(), SimTime::from_secs(10));
             // Completion callbacks do not switch phase before the receiving engine runs.
             assert_eq!(agent.act_type().external(), "home");
             let agent = agent.finish_activity(SimTime::from_secs(10)).expect_leg();
@@ -1246,7 +1271,7 @@ mod tests {
             );
             assert_eq!(agent.distance(), Some(100.0));
             assert!(agent.transit().is_none());
-            agent.notify_begin_teleportation(SimTime::from_secs(10));
+            agent.notify_begin_teleportation(&mut Default::default(), SimTime::from_secs(10));
             assert_eq!(agent.curr_link_id(), Some(&Id::get_from_ext("l2")));
             assert_eq!(agent.mode().external(), "car");
             let agent = agent.finish_leg(SimTime::from_secs(21)).expect_activity();
@@ -1310,7 +1335,7 @@ mod tests {
                     }
                 }
                 let mut agent = agent.try_into_teleportation().unwrap();
-                agent.notify_begin_teleportation(SimTime::default());
+                agent.notify_begin_teleportation(&mut Default::default(), SimTime::default());
                 assert_eq!(
                     agent.curr_link_id().unwrap().external(),
                     *links.last().unwrap()
@@ -1366,7 +1391,7 @@ mod tests {
                 assert_eq!(original, std::ptr::from_ref(agent.as_ref()).cast::<()>());
                 let mut agent = agent.try_into_teleportation().unwrap();
                 assert_eq!(original, std::ptr::from_ref(agent.as_ref()).cast::<()>());
-                agent.notify_begin_teleportation(SimTime::default());
+                agent.notify_begin_teleportation(&mut Default::default(), SimTime::default());
                 assert!(agent.curr_link_id().is_some());
             }
         }
@@ -1406,7 +1431,7 @@ mod tests {
         );
         assert_eq!(agent.distance(), Some(100.0));
         assert_eq!(agent.destination_link(), route.end_link());
-        agent.notify_begin_teleportation(SimTime::default());
+        agent.notify_begin_teleportation(&mut Default::default(), SimTime::default());
         assert_eq!(agent.curr_link_id(), Some(route.end_link()));
     }
 
@@ -1506,7 +1531,7 @@ mod tests {
         let mut env = ThreadLocalComputationalEnvironment::default();
         logic.notify_wakeup(&mut env, SimTime::from_secs(5), SimTime::from_secs(5));
         assert_eq!(next_mode(&logic), "car");
-        logic.notify_finished(SimTime::from_secs(10));
+        logic.notify_finished(&mut Default::default(), SimTime::from_secs(10));
         assert_eq!(next_mode(&logic), "bike");
     }
 
@@ -1594,7 +1619,7 @@ mod tests {
             );
             let mut activity = driver.finish_leg(SimTime::from_secs(2)).expect_activity();
             assert_eq!(original, std::ptr::from_ref(activity.as_ref()).cast::<()>());
-            activity.notify_finished(SimTime::from_secs(3));
+            activity.notify_finished(&mut Default::default(), SimTime::from_secs(3));
             let leg = activity.finish_activity(SimTime::from_secs(3)).expect_leg();
             assert_eq!(
                 leg.mode().external(),
@@ -1602,7 +1627,7 @@ mod tests {
             );
             let mut traveler = leg.try_into_teleportation().unwrap();
             assert_eq!(original, std::ptr::from_ref(traveler.as_ref()).cast::<()>());
-            traveler.notify_begin_teleportation(SimTime::from_secs(3));
+            traveler.notify_begin_teleportation(&mut Default::default(), SimTime::from_secs(3));
             let final_activity = traveler.finish_leg(SimTime::from_secs(4)).expect_activity();
             assert_eq!(
                 original,
@@ -1681,7 +1706,7 @@ mod tests {
 
             assert!(!passenger.wants_to_alight(env, &Id::create("2a"), now));
             assert!(passenger.wants_to_alight(env, &Id::create("3"), now));
-            passenger.notify_left_vehicle(now);
+            passenger.notify_left_vehicle(&mut Default::default(), now);
             assert_eq!(passenger.curr_link_id().unwrap().external(), "l2");
         }
     }

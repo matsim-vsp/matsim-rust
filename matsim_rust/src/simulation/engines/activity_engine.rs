@@ -72,7 +72,7 @@ impl ActivityEngine {
                         .unwrap(),
                 );
             }
-            ActivityEngine::notify_act_end(agent, now);
+            ActivityEngine::notify_act_end(&mut self.comp_env, agent, now);
         }
         end_agents
     }
@@ -131,8 +131,12 @@ impl ActivityEngine {
         agent.notify_wakeup(comp_env, end_time, now);
     }
 
-    fn notify_act_end(agent: &mut ActivityAgent, now: SimTime) {
-        agent.notify_finished(now);
+    fn notify_act_end(
+        comp_env: &mut ThreadLocalComputationalEnvironment,
+        agent: &mut ActivityAgent,
+        now: SimTime,
+    ) {
+        agent.notify_finished(comp_env, now);
     }
 }
 
@@ -319,7 +323,11 @@ mod tests {
                 .unwrap()
                 .push(Call::Wakeup { end_time, now });
         }
-        fn notify_finished(&mut self, now: SimTime) {
+        fn notify_finished(
+            &mut self,
+            _comp_env: &mut ThreadLocalComputationalEnvironment,
+            now: SimTime,
+        ) {
             self.calls.lock().unwrap().push(Call::Finished { now });
         }
         fn finish_activity(self: Box<Self>, _now: SimTime) -> NextPhase {
