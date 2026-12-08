@@ -409,7 +409,15 @@ impl TeleportationLogic for PlanBasedSimulationLogic {
         }
     }
     fn arrival_time(&self, departure: SimTime) -> SimTime {
-        departure.saturating_add(self.curr_leg().travel_time())
+        let leg = self.curr_leg();
+        let travel_time = TimeInterpretation::decide_on_leg_travel_time(leg).unwrap_or_else(|| {
+            panic!(
+                "Neither route nor leg travel time is set for this leg. The mode of this leg is: {}. \
+                If this is a teleported mode, the travel time must be present. Leg: {:?}",
+                leg.mode, leg
+            )
+        });
+        departure.saturating_add(travel_time)
     }
     fn distance(&self) -> Option<f64> {
         self.route().as_generic().distance()
@@ -1469,6 +1477,7 @@ mod tests {
     #[deterministic_id_test]
     fn owned_roles_follow_route_capabilities_and_preserve_allocation() {
         use crate::simulation::scenario::population::{
+
             InternalNetworkRoute, InternalPtRoute, InternalPtRouteDescription,
         };
         let pt = InternalRoute::Pt(InternalPtRoute {
@@ -1521,6 +1530,7 @@ mod tests {
     #[deterministic_id_test]
     fn pt_routes_only_offer_teleportation_and_keep_their_metadata() {
         use crate::simulation::scenario::population::{
+
             InternalPtRoute, InternalPtRouteDescription,
         };
         let route = InternalRoute::Pt(InternalPtRoute {
@@ -1791,6 +1801,7 @@ mod tests {
     #[deterministic_id_test]
     fn passengers_board_the_planned_line_while_it_serves_their_egress_stop() {
         use crate::simulation::scenario::population::{
+
             InternalPtRoute, InternalPtRouteDescription,
         };
         let stops = |ids: &[&str]| ids.iter().map(|id| Id::create(id)).collect::<Vec<_>>();
