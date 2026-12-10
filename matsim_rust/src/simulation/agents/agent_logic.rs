@@ -100,16 +100,47 @@ pub struct InVehicleRerouting {
 
 /// The setting of agents who ask for the trip after their next activity already when they leave the
 /// current one, if they will arrive at the next activity after its wake-up (planned end minus the
-/// preplanning horizon). The request names the predicted departure D. The agent adopts the answer if
-/// it actually departs at D' with D <= D' <= D + tolerance, otherwise it drops the answer and asks as
-/// without this setting. The bound is one-sided because waiting at D' >= D never waits for a
-/// timetable snapshot that the simulation has not completed yet: the snapshot of the request ends at
-/// D - g <= D' (g the information delay), for any g and snapshot interval.
+/// preplanning horizon). The request names the predicted departure D.
+///
+/// At the next activity, the agent actually departs at D'. If D' is close enough to D, it adopts the
+/// early answer: it sends no new request and, if the answer has not arrived yet, waits for it at D'.
+/// Otherwise it drops the early answer and asks again at its wake-up, as without this setting.
+/// Close enough means
+///
+/// ```text
+/// D - min(tolerance, g) <= D' <= D + tolerance        (g the information delay)
+/// ```
+///
+/// Why not D - tolerance as the lower bound: the router routes the early request on the timetable
+/// snapshot of D - g (rounded down to the snapshot interval), and it cannot answer before the
+/// simulation has reached that snapshot. An agent that adopts the answer and departs before the
+/// snapshot would wait for it at D', and with it the whole simulation, which then never
+/// reaches the snapshot: a deadlock. For example, with an interval of 60 s, g = 60 s and a tolerance
+/// of 120 s, the request for D = 8:10:30 names the snapshot of 8:09:00; an agent that adopted the
+/// answer at D' = 8:08:50 would wait forever. From D' >= D - g on, the snapshot is always done, so the
+/// lower bound is D - g if the tolerance is larger than g. Answers of agents that depart even earlier
+/// are dropped, and their new request names an earlier snapshot. Without snapshots, the router waits
+/// for nothing, and the lower bound is D - tolerance.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EarlyRequests {
-    /// The latest actual departure, as the excess over the predicted one, for which the early
-    /// answer is adopted.
+    /// The largest difference between the actual and the predicted departure, in both directions,
+    /// for which the early answer is adopted.
     pub tolerance: Duration,
+    /// g, the information delay of the timetable snapshots that the requests name, or `None` if the
+    /// routers route without snapshots.
+    pub information_delay: Option<Duration>,
+}
+
+impl EarlyRequests {
+    /// Whether an early answer for the departure `predicted` is adopted at the departure `actual`.
+    fn adopts(&self, predicted: SimTime, actual: SimTime) -> bool {
+        // not before the snapshot of the request, see the type
+        let before = self
+            .information_delay
+            .map_or(self.tolerance, |g| g.min(self.tolerance));
+        predicted.saturating_sub(before) <= actual
+            && actual <= predicted.saturating_add(self.tolerance)
+    }
 }
 
 impl Identifiable<InternalPerson> for PlanBasedSimulationLogic {
@@ -550,10 +581,6 @@ impl AdaptivePlanBasedSimulationLogic {
         }
     }
 
-    fn tolerance(&self) -> Duration {
-        self.early_requests.map_or(Duration::ZERO, |e| e.tolerance)
-    }
-
     // Decides both whether the agent wants a wake-up and whether it reacts to one. If these two
     // differed, an agent would ask for the same wake-up forever.
     fn preplanning_horizon(&self) -> Option<u32> {
@@ -939,9 +966,9 @@ impl ActivityLogic for AdaptivePlanBasedSimulationLogic {
         if let Some((receiver, predicted_end_time)) = self.early_answer.take() {
             let actual_end_time = self.delegate.activity_end_time.unwrap().max(now);
 
-            // Assume: predicted <= actual <= predicted + tolerance.
-            if predicted_end_time <= actual_end_time
-                && actual_end_time <= predicted_end_time.saturating_add(self.tolerance())
+            if self
+                .early_requests
+                .is_some_and(|early| early.adopts(predicted_end_time, actual_end_time))
             {
                 self.route_receiver = Some(receiver);
             }

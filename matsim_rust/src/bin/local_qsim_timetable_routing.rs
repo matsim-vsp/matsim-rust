@@ -51,8 +51,8 @@ struct TimetableRoutingCommandLineArgs {
     #[clap(long)]
     in_vehicle_rerouting: bool,
     /// Agents ask for the trip after their next activity when they leave the current one if they will arrive after
-    /// its wake-up, and adopt the answer if they depart at most this many seconds after the predicted departure
-    /// (see `EarlyRequests`). Needs `--horizon` to have an effect.
+    /// its wake-up, and adopt the answer if they depart at most this many seconds after or before the predicted
+    /// departure, before it at most `--information-delay` (see `EarlyRequests`). Needs `--horizon` to have an effect.
     #[clap(long)]
     early_requests: Option<u64>,
     #[clap(flatten)]
@@ -114,6 +114,7 @@ fn main() {
         info!("agents ask early, tolerance {tolerance} s.");
         EarlyRequests {
             tolerance: Duration::from_secs(tolerance),
+            information_delay: Some(information_delay),
         }
     });
     let agent_source = PreplanningHorizonAgentSource {

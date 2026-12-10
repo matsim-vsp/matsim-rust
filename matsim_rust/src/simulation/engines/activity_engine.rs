@@ -613,9 +613,12 @@ mod tests {
 
     // The agent asks for the trip after "work" when it leaves "home" at 10, because the answer for its
     // first trip (20 s instead of the planned 1 s) lets it arrive at 30, after the wake-up of "work"
-    // (end 15 minus the horizon 5). It arrives at 31.
+    // (end 15 minus the horizon 5). It arrives at `arrival` and departs at once.
     // Returns the (departure time, now) of the requests.
-    fn early_request_run(tolerance_secs: u64) -> (Vec<(SimTime, SimTime)>, LegAgent) {
+    fn early_request_run(
+        early_requests: EarlyRequests,
+        arrival: u64,
+    ) -> (Vec<(SimTime, SimTime)>, LegAgent) {
         Id::<String>::create("new_mode");
         let (env, mut recv) = routing_env(ScenarioCore::default());
         let handle = std::thread::spawn(move || {
@@ -672,11 +675,10 @@ mod tests {
             None,
         ));
 
-        let tolerance = Duration::from_secs(tolerance_secs);
         let agent = AdaptivePlanBasedSimulationLogic::new_agent_with(
             InternalPerson::new(Id::create("1"), plan),
             None,
-            Some(EarlyRequests { tolerance }),
+            Some(early_requests),
         );
         let mut engine = create_engine(vec![agent], env);
         assert!(engine.do_step(0, vec![]).is_empty());
@@ -685,21 +687,28 @@ mod tests {
         let leg = agent
             .finish_activity(SimTime::from_secs(10))
             .expect_leg()
-            .finish_leg(SimTime::from_secs(31))
+            .finish_leg(SimTime::from_secs(arrival))
             .expect_activity();
         let leg = engine
-            .do_step(31, vec![leg])
+            .do_step(arrival, vec![leg])
             .pop()
             .unwrap()
-            .finish_activity(SimTime::from_secs(31))
+            .finish_activity(SimTime::from_secs(arrival))
             .expect_leg();
         drop(engine);
         (handle.join().unwrap(), leg)
     }
 
+    fn early(tolerance: u64, information_delay: Option<u64>) -> EarlyRequests {
+        EarlyRequests {
+            tolerance: Duration::from_secs(tolerance),
+            information_delay: information_delay.map(Duration::from_secs),
+        }
+    }
+
     #[deterministic_id_test]
     fn an_agent_asks_early_for_the_trip_after_a_late_arrival() {
-        let (requests, leg) = early_request_run(5);
+        let (requests, leg) = early_request_run(early(5, None), 31);
         let secs = |d, n| (SimTime::from_secs(d), SimTime::from_secs(n));
         assert_eq!(requests, [secs(10, 5), secs(30, 10)]);
         // The early answer is the leg of the trip after "work".
@@ -708,9 +717,26 @@ mod tests {
 
     #[deterministic_id_test]
     fn an_early_answer_outside_the_tolerance_is_dropped() {
-        let (requests, _) = early_request_run(0);
+        let (requests, _) = early_request_run(early(0, None), 31);
         let secs = |d, n| (SimTime::from_secs(d), SimTime::from_secs(n));
         assert_eq!(requests, [secs(10, 5), secs(30, 10), secs(31, 31)]);
+    }
+
+    #[deterministic_id_test]
+    fn an_early_answer_is_adopted_up_to_the_tolerance_before_the_predicted_departure() {
+        let (requests, leg) = early_request_run(early(5, Some(5)), 28);
+        let secs = |d, n| (SimTime::from_secs(d), SimTime::from_secs(n));
+        assert_eq!(requests, [secs(10, 5), secs(30, 10)]);
+        assert_eq!(leg.mode(), &Id::get_from_ext("new_mode"));
+    }
+
+    // Departing at 28 before 30 - g = 29, the agent would wait for a snapshot that the simulation
+    // has not completed.
+    #[deterministic_id_test]
+    fn an_early_answer_more_than_the_information_delay_before_the_predicted_departure_is_dropped() {
+        let (requests, _) = early_request_run(early(5, Some(1)), 28);
+        let secs = |d, n| (SimTime::from_secs(d), SimTime::from_secs(n));
+        assert_eq!(requests, [secs(10, 5), secs(30, 10), secs(28, 28)]);
     }
 
     fn routing_env(
