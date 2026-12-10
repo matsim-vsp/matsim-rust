@@ -82,7 +82,7 @@ impl TeleportationEngine {
         net_message_broker: &mut NetMessageBroker<C>,
     ) {
         let now_time = self.clock.tick_to_time(now);
-        agent.notify_begin_teleportation(now_time);
+        agent.notify_begin_teleportation(&mut self.comp_env, now_time);
         let end_time = agent.arrival_time(now_time);
         let teleportation = TeleportationAgentWithFixedEnd::new(agent, end_time);
 
@@ -222,6 +222,7 @@ mod tests {
         TeleportationLogic, TransitDriverAgent, TransitTeleportation,
     };
     use crate::simulation::agents::agent_logic::PlanBasedSimulationLogic;
+    use crate::simulation::controller::ThreadLocalComputationalEnvironment;
     use crate::simulation::id::Id;
     use crate::simulation::scenario::Coordinate;
     use crate::simulation::scenario::network::Link;
@@ -345,7 +346,7 @@ mod tests {
             started: Arc::clone(&started),
         };
         let mut agent: TeleportationAgent = Box::new(logic);
-        agent.notify_begin_teleportation(SimTime::from_secs(1));
+        agent.notify_begin_teleportation(&mut Default::default(), SimTime::from_secs(1));
         assert_eq!(started.load(Ordering::SeqCst), 1);
 
         let clock = SimClock::new(1);
@@ -423,9 +424,13 @@ mod tests {
         fn transit(&self) -> Option<TransitTeleportation<'_>> {
             self.delegate.transit()
         }
-        fn notify_begin_teleportation(&mut self, now: SimTime) {
+        fn notify_begin_teleportation(
+            &mut self,
+            comp_env: &mut ThreadLocalComputationalEnvironment,
+            now: SimTime,
+        ) {
             self.started.fetch_add(1, Ordering::SeqCst);
-            self.delegate.notify_begin_teleportation(now);
+            self.delegate.notify_begin_teleportation(comp_env, now);
         }
     }
 

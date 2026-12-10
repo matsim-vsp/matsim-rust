@@ -738,8 +738,8 @@ mod tests {
         start_ride(&mut departing, &transit, departure, &passenger);
 
         let mut driver = Box::new(PlannedDriver::new(&transit, departure, time(6, 0)));
-        driver.notify_stop_arrived(time(6, 0));
-        driver.notify_stop_departed(time(6, 1), time(6, 0));
+        driver.notify_stop_arrived(&mut Default::default(), time(6, 0));
+        driver.notify_stop_departed(&mut Default::default(), time(6, 1), time(6, 0));
         let mut vehicle = TransitVehicle::new(transit.vehicle(departure).clone(), driver);
         vehicle.add_passenger(passenger_agent);
         let attachment = departing.send(PartitionChangeEntity::TransitVehicle(&vehicle));
