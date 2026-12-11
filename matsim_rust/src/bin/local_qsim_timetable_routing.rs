@@ -7,10 +7,8 @@
 //! the trip after their next activity when they leave the current one, if they will arrive late.
 
 use clap::Parser;
-use matsim_rust::external_services::routing::timetable_adapter::{
-    TimetableRoutingAdapterFactory, send_timetable_fn,
-};
-use matsim_rust::external_services::{AdapterHandleBuilder, AsyncExecutor, ExternalServiceType};
+use matsim_rust::external_services::routing::timetable_adapter::TimetableRoutingAdapterFactory;
+use matsim_rust::external_services::{AsyncExecutor, ExternalServiceType};
 use matsim_rust::simulation::agents::agent_logic::{EarlyRequests, InVehicleRerouting};
 use matsim_rust::simulation::build_info::GIT_VERSION;
 use matsim_rust::simulation::config::Config;
@@ -25,7 +23,7 @@ use matsim_rust::simulation::scenario::population::PREPLANNING_HORIZON;
 use matsim_rust::simulation::scenario::trip_structure_utils::{
     get_trip_spans_default, identify_main_mode,
 };
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::info;
 
@@ -70,11 +68,7 @@ fn main() {
     let interval = Duration::from_secs(args.interval);
     let information_delay = Duration::from_secs(args.information_delay);
 
-    // One thread for each partition and one for the adapter.
-    let total_thread_count = config.partitioning().num_parts + 1;
-    let barrier = Arc::new(Barrier::new(total_thread_count as usize));
-
-    let executor = AsyncExecutor::from_config(&config, barrier.clone());
+    let executor = AsyncExecutor::from_config(&config);
     let factory = TimetableRoutingAdapterFactory::new(
         args.router_ip,
         config.clone(),
@@ -82,16 +76,7 @@ fn main() {
         interval,
         information_delay,
     );
-    let (router_handle, send, send_sd) = executor.spawn_thread("router", factory);
-
-    // Creating the adapter handle. This is necessary for regulated shutdown of the adapter thread.
-    let adapters = vec![
-        AdapterHandleBuilder::default()
-            .shutdown_sender(send_sd)
-            .handle(router_handle)
-            .build()
-            .unwrap(),
-    ];
+    let (router_handle, send) = executor.spawn_thread("router", factory);
 
     let mut services = ExternalServices::default();
     services.insert(
@@ -105,7 +90,7 @@ fn main() {
         info!("{marked} pt trips got the preplanning horizon of {horizon} s.");
     }
 
-    let (extension, snapshots) = timetable_snapshots(interval, send_timetable_fn(send));
+    let (extension, snapshots) = timetable_snapshots(interval, send);
     let in_vehicle_rerouting = args.in_vehicle_rerouting.then(|| {
         info!("pt passengers reroute in their vehicle, information delay {information_delay:?}.");
         InVehicleRerouting { information_delay }
@@ -126,8 +111,7 @@ fn main() {
         .add_agent_source(StopDelayDriverAgentSource)
         .extension(extension)
         .external_services(services)
-        .global_barrier(barrier)
-        .adapter_handles(adapters)
+        .adapter_handles(vec![router_handle])
         .build()
         .unwrap()
         .run();

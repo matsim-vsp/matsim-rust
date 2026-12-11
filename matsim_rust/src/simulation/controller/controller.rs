@@ -80,7 +80,6 @@ pub struct ControllerBuilder {
     controller_event_register_fn: Vec<Box<ControllerListenerRegisterFn>>,
     worker_listener_register_fn: HashMap<u32, Vec<Box<WorkerListenerRegisterFunction>>>,
     external_services: ExternalServices,
-    global_barrier: Option<Arc<Barrier>>,
     adapter_handles: Vec<AdapterHandle>,
     scoring_function: Option<Box<dyn PlanScorer>>,
     /// Network mode -> mode whose observed travel times its router uses, see
@@ -97,7 +96,6 @@ impl ControllerBuilder {
             controller_event_register_fn: Vec::new(),
             worker_listener_register_fn: HashMap::new(),
             external_services: ExternalServices::default(),
-            global_barrier: None,
             adapter_handles: Vec::new(),
             scoring_function: None,
             travel_time_modes: HashMap::new(),
@@ -115,11 +113,8 @@ impl ControllerBuilder {
         let num_parts = self.scenario.config.partitioning().num_parts;
         let end_time = self.scenario.config.qsim().end_time;
 
-        // create a barrier for the number of partitions, if not provided
-        let barrier = self
-            .global_barrier
-            .take()
-            .unwrap_or_else(|| Arc::new(Barrier::new(num_parts as usize)));
+        // the barrier of the mobsim workers, which they wait at before their first iteration
+        let barrier = Arc::new(Barrier::new(num_parts as usize));
 
         let mut controller_event_manager = ControllerEventsManager::default();
         for register_fn in self.controller_event_register_fn {
@@ -270,11 +265,6 @@ impl ControllerBuilder {
         self
     }
 
-    pub fn global_barrier(mut self, b: Arc<Barrier>) -> Self {
-        self.global_barrier = Some(b);
-        self
-    }
-
     /// Lets the router of the network mode `mode` use the observed travel times of
     /// `travel_time_mode`, like MATSim's `addTravelTimeBinding(mode).to(...)`. This is meant for
     /// modes that the mobsim does not move on the network, so that no travel times are observed for
@@ -417,6 +407,18 @@ impl Controller {
         let mut mobsim_workers = self.start_mobsim_workers();
         let scoring_pool = ScoringPool::new(&self.scenario.core, self.scoring_function.take());
         let replanning_pool = ReplanningPool::new(&self.scenario.core, self.trip_router.clone());
+
+        // The start-up of external services (e.g. connecting to routers) belongs to no phase.
+        if !self.adapter_handles.is_empty() {
+            info!(
+                "Waiting for {} external service adapter(s) to be ready",
+                self.adapter_handles.len()
+            );
+            for adapter in &mut self.adapter_handles {
+                adapter.wait_until_ready();
+            }
+            info!("All external service adapters are ready");
+        }
 
         for iteration in first_iteration..=last_iteration {
             if iteration != first_iteration {

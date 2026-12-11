@@ -14,10 +14,8 @@
 
 use crate::recording_router::RecordingRouter;
 use macros::deterministic_id_test;
-use matsim_rust::external_services::routing::timetable_adapter::{
-    TimetableRoutingAdapterFactory, send_timetable_fn,
-};
-use matsim_rust::external_services::{AdapterHandleBuilder, AsyncExecutor, ExternalServiceType};
+use matsim_rust::external_services::routing::timetable_adapter::TimetableRoutingAdapterFactory;
+use matsim_rust::external_services::{AsyncExecutor, ExternalServiceType};
 use matsim_rust::generated::routing::timetable_update::Update;
 use matsim_rust::simulation::agents::agent_logic::InVehicleRerouting;
 use matsim_rust::simulation::config::{CommandLineArgs, Config, PartitionMethod};
@@ -40,7 +38,7 @@ use matsim_rust::simulation::scenario::trip_structure_utils::{
 use matsim_rust::simulation::time::SimTime;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Delays of one departure at stops of its route, as in the attributes of the departure.
@@ -203,9 +201,7 @@ fn timetable_updates_reach_the_router() {
         PathBuf::from("./test_output/simulation/pt_delays_timetable_updates");
     let config = Arc::new(config);
 
-    // One thread for each partition and one for the adapter, as in `local_qsim_routing`.
-    let barrier = Arc::new(Barrier::new(config.partitioning().num_parts as usize + 1));
-    let executor = AsyncExecutor::from_config(&config, barrier.clone());
+    let executor = AsyncExecutor::from_config(&config);
     let interval = Duration::from_secs(60);
     let factory = TimetableRoutingAdapterFactory::new(
         vec![address],
@@ -214,14 +210,7 @@ fn timetable_updates_reach_the_router() {
         interval,
         Duration::ZERO,
     );
-    let (router_handle, send, send_sd) = executor.spawn_thread("router", factory);
-    let adapters = vec![
-        AdapterHandleBuilder::default()
-            .shutdown_sender(send_sd)
-            .handle(router_handle)
-            .build()
-            .unwrap(),
-    ];
+    let (router_handle, send) = executor.spawn_thread("router", factory);
 
     let mut scenario = Scenario::load(config);
     set_delay(
@@ -231,12 +220,11 @@ fn timetable_updates_reach_the_router() {
             delays: r#"[{"stopIndex":0,"departureDelayOffset":300}]"#,
         },
     );
-    let (extension, snapshots) = timetable_snapshots(interval, send_timetable_fn(send.clone()));
+    let (extension, snapshots) = timetable_snapshots(interval, send.clone());
     ControllerBuilder::default_with_scenario(scenario)
         .add_agent_source(StopDelayDriverAgentSource)
         .extension(extension)
-        .global_barrier(barrier)
-        .adapter_handles(adapters)
+        .adapter_handles(vec![router_handle])
         .build()
         .unwrap()
         .run();
@@ -311,9 +299,7 @@ fn versioned_requests_reach_the_router() {
     config.output_mut().output_dir = output_dir.clone();
     let config = Arc::new(config);
 
-    // One thread for each partition and one for the adapter, as in `local_qsim_routing`.
-    let barrier = Arc::new(Barrier::new(config.partitioning().num_parts as usize + 1));
-    let executor = AsyncExecutor::from_config(&config, barrier.clone());
+    let executor = AsyncExecutor::from_config(&config);
     let factory = TimetableRoutingAdapterFactory::new(
         vec![address],
         config.clone(),
@@ -321,14 +307,7 @@ fn versioned_requests_reach_the_router() {
         INTERVAL,
         INFORMATION_DELAY,
     );
-    let (router_handle, send, send_sd) = executor.spawn_thread("router", factory);
-    let adapters = vec![
-        AdapterHandleBuilder::default()
-            .shutdown_sender(send_sd)
-            .handle(router_handle)
-            .build()
-            .unwrap(),
-    ];
+    let (router_handle, send) = executor.spawn_thread("router", factory);
     let mut services = ExternalServices::default();
     services.insert(
         ExternalServiceType::Routing("pt".into()),
@@ -347,14 +326,13 @@ fn versioned_requests_reach_the_router() {
     let pt_persons = mark_pt_trips_with_horizon(&mut scenario, 600);
     assert!(!pt_persons.is_empty(), "No person with a pt trip.");
 
-    let (extension, snapshots) = timetable_snapshots(INTERVAL, send_timetable_fn(send));
+    let (extension, snapshots) = timetable_snapshots(INTERVAL, send);
     ControllerBuilder::default_with_scenario(scenario)
         .agent_sources(vec![Arc::new(PreplanningHorizonAgentSource::default())])
         .add_agent_source(StopDelayDriverAgentSource)
         .extension(extension)
         .external_services(services)
-        .global_barrier(barrier)
-        .adapter_handles(adapters)
+        .adapter_handles(vec![router_handle])
         .build()
         .unwrap()
         .run();
@@ -459,9 +437,7 @@ fn a_passenger_reroutes_in_the_vehicle_before_a_missed_transfer() {
         let (address, _, _) =
             RecordingRouter::start_with_answers(HashMap::from([(PASSENGER.to_string(), answer)]));
 
-        // One thread for each partition and one for the adapter, as in `local_qsim_routing`.
-        let barrier = Arc::new(Barrier::new(parts + 1));
-        let executor = AsyncExecutor::from_config(&config, barrier.clone());
+        let executor = AsyncExecutor::from_config(&config);
         let factory = TimetableRoutingAdapterFactory::new(
             vec![address],
             config.clone(),
@@ -469,14 +445,7 @@ fn a_passenger_reroutes_in_the_vehicle_before_a_missed_transfer() {
             INTERVAL,
             INFORMATION_DELAY,
         );
-        let (router_handle, send, send_sd) = executor.spawn_thread("router", factory);
-        let adapters = vec![
-            AdapterHandleBuilder::default()
-                .shutdown_sender(send_sd)
-                .handle(router_handle)
-                .build()
-                .unwrap(),
-        ];
+        let (router_handle, send) = executor.spawn_thread("router", factory);
         let mut services = ExternalServices::default();
         services.insert(
             ExternalServiceType::Routing("pt".into()),
@@ -484,7 +453,7 @@ fn a_passenger_reroutes_in_the_vehicle_before_a_missed_transfer() {
         );
 
         // No preplanning horizon, so the only requests are those from the vehicles.
-        let (extension, snapshots) = timetable_snapshots(INTERVAL, send_timetable_fn(send));
+        let (extension, snapshots) = timetable_snapshots(INTERVAL, send);
         ControllerBuilder::default_with_scenario(scenario)
             .agent_sources(vec![Arc::new(PreplanningHorizonAgentSource {
                 in_vehicle_rerouting: Some(InVehicleRerouting {
@@ -495,8 +464,7 @@ fn a_passenger_reroutes_in_the_vehicle_before_a_missed_transfer() {
             .add_agent_source(StopDelayDriverAgentSource)
             .extension(extension)
             .external_services(services)
-            .global_barrier(barrier)
-            .adapter_handles(adapters)
+            .adapter_handles(vec![router_handle])
             .build()
             .unwrap()
             .run();

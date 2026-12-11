@@ -19,10 +19,13 @@ use crate::simulation::pt::snapshot_thread::{BaseTimetable, TimetableMessage};
 use crate::simulation::pt::snapshots::{Snapshot, SnapshotId};
 use crate::simulation::pt::time_rules::StopTimes;
 use crate::simulation::time::SimTime;
+use futures::StreamExt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 use tracing::{debug, error, info};
 
@@ -31,7 +34,7 @@ use tracing::{debug, error, info};
 pub struct TimetableRoutingAdapter {
     clients: RingIter<RoutingServiceClient<Channel>>,
     /// The timetable connection of each router, in the order of `clients`.
-    timetables: Vec<TimetableConnection>,
+    timetable_connections: Vec<TimetableConnection>,
     /// The number of each departure in the base timetable, by `DepartureIndex`; set by the
     /// `Base` message.
     departure_numbers: Option<Vec<u32>>,
@@ -54,24 +57,80 @@ struct TimetableConnection {
 
 /// The open `UpdateTimetable` call to one router.
 struct TimetableStream {
-    sender: UnboundedSender<TimetableUpdate>,
+    /// Tokio sender for the updates. The sender of the oneshot channel fires once the call has
+    /// pulled the update from the stream.
+    sender: UnboundedSender<(TimetableUpdate, Option<oneshot::Sender<()>>)>,
     /// Ends when the router has answered the call, which it does after the sender is dropped.
-    task: JoinHandle<()>,
+    guard: JoinHandle<()>,
 }
 
-/// Returns a function for [`timetable_snapshots`](crate::simulation::pt::snapshot_thread::timetable_snapshots)
-/// as its output, which hands the messages to the routing adapter behind `sender`.
-pub fn send_timetable_fn(
+impl TimetableStream {
+    /// Creates a new stream to the router at `address`, with the given client.
+    /// All done here is manly due to technical tokio reasons.
+    fn new(mut client: TimetableServiceClient<Channel>, address: String) -> Self {
+        let (tokio_sender, tokio_receiver) = unbounded_channel();
+        // Convert receiver into a stream. Once the next update is pulled from the stream,
+        // the oneshot sender is fired. This doesn't necessarily mean that the router has
+        // processed the update, but that it has been sent to the router. paul, dec '26.
+        let update_stream = UnboundedReceiverStream::new(tokio_receiver).map(
+            |(update, taken): (TimetableUpdate, Option<oneshot::Sender<()>>)| {
+                // The update is handed to the call now.
+                if let Some(taken) = taken {
+                    let _ = taken.send(());
+                }
+                update
+            },
+        );
+
+        // This task is finished once the sender is dropped.
+        let guard = tokio::spawn(async move {
+            client
+                .update_timetable(update_stream)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("Timetable stream init to the router {address} failed: {e}")
+                });
+        });
+        TimetableStream {
+            sender: tokio_sender,
+            guard,
+        }
+    }
+}
+
+/// Returns the function with which the thread of
+/// [`timetable_snapshots`](crate::simulation::pt::snapshot_thread::timetable_snapshots) hands its
+/// messages to the routing adapter behind `sender`.
+///
+/// For [`TimetableMessage::IterationStart`], the function returns only once all routers have
+/// taken the message. This is after a [`TimetableMessage::Base`] message has been sent.
+///
+/// The returned function makes sure that the router has received the timetable messages
+/// before the simulation starts sending requests for the iteration.
+pub(crate) fn send_timetable_fn(
     sender: tokio::sync::mpsc::Sender<RoutingAdapterMessage>,
 ) -> impl FnMut(TimetableMessage) + Send + 'static {
     move |message| {
-        if sender
-            .blocking_send(RoutingAdapterMessage::Timetable(message))
-            .is_err()
-        {
-            // After the adapter has ended, nobody needs the timetable, so the last deltas of a
-            // run may be missing.
-            debug!("The routing adapter has ended, dropping a timetable message");
+        let (taken_sender, taken_receiver) = match &message {
+            TimetableMessage::IterationStart(_) => {
+                let (taken_sender, taken_receiver) = oneshot::channel();
+                (Some(taken_sender), Some(taken_receiver))
+            }
+            _ => (None, None),
+        };
+        sender
+            .blocking_send(RoutingAdapterMessage::Timetable {
+                message,
+                taken_sender,
+            })
+            .expect("The routing adapter has ended, dropping a timetable message");
+        if let Some(receiver) = taken_receiver {
+            receiver.blocking_recv().unwrap_or_else(|_| {
+                panic!(
+                    "The routing adapter or a timetable stream to a router has ended before all \
+                     routers took the start of an iteration"
+                )
+            });
         }
     }
 }
@@ -159,8 +218,11 @@ impl RequestAdapter<RoutingAdapterMessage> for TimetableRoutingAdapter {
     fn on_request(&mut self, message: RoutingAdapterMessage) {
         let internal_req = match message {
             RoutingAdapterMessage::Request(req) => req,
-            RoutingAdapterMessage::Timetable(message) => {
-                self.send_timetables(message);
+            RoutingAdapterMessage::Timetable {
+                message,
+                taken_sender: taken,
+            } => {
+                self.send_timetables(message, taken);
                 return;
             }
         };
@@ -210,15 +272,18 @@ impl RequestAdapter<RoutingAdapterMessage> for TimetableRoutingAdapter {
     }
 
     fn on_shutdown(&mut self) {
-        for (client, timetable) in (&mut self.clients).into_iter().zip(&mut self.timetables) {
+        for (client, timetable) in (&mut self.clients)
+            .into_iter()
+            .zip(&mut self.timetable_connections)
+        {
             let mut c = client.clone();
             let stream = timetable.stream.take();
             let address = timetable.address.clone();
             let handle = tokio::spawn(async move {
                 // The router gets the whole stream before it is shut down.
-                if let Some(TimetableStream { sender, task }) = stream {
+                if let Some(TimetableStream { sender, guard }) = stream {
                     drop(sender);
-                    task.await.unwrap_or_else(|e| {
+                    guard.await.unwrap_or_else(|e| {
                         panic!("The timetable stream to the router {address} failed: {e}")
                     });
                 }
@@ -234,14 +299,14 @@ impl RequestAdapter<RoutingAdapterMessage> for TimetableRoutingAdapter {
 impl TimetableRoutingAdapter {
     fn new(
         clients: Vec<RoutingServiceClient<Channel>>,
-        timetables: Vec<TimetableConnection>,
+        timetable_connections: Vec<TimetableConnection>,
         shutdown_handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
         interval: Duration,
         information_delay: Duration,
     ) -> Self {
         Self {
             clients: RingIter::new(clients),
-            timetables,
+            timetable_connections,
             departure_numbers: None,
             shutdown_handles,
             iteration: None,
@@ -251,7 +316,13 @@ impl TimetableRoutingAdapter {
     }
 
     /// Sends the message to all routers, over streams that are opened with the first message.
-    fn send_timetables(&mut self, message: TimetableMessage) {
+    /// If `taken_sender` is given, it fires once every router has taken the last update of the message
+    /// (see [`TimetableStream`]); it is dropped if a stream ends before that.
+    fn send_timetables(
+        &mut self,
+        message: TimetableMessage,
+        taken_sender: Option<oneshot::Sender<()>>,
+    ) {
         if let TimetableMessage::IterationStart(iteration) = &message {
             self.iteration = Some(*iteration);
         }
@@ -260,25 +331,42 @@ impl TimetableRoutingAdapter {
             convert_timetable_updates(message, &mut self.departure_numbers, |snapshot_id| {
                 oldest_needed(snapshot_id, information_delay, interval)
             });
-        for router in &mut self.timetables {
-            let stream = router.stream.get_or_insert_with(|| {
-                let (sender, receiver) = unbounded_channel();
-                let updates = futures::stream::unfold(receiver, |mut receiver| async move {
-                    receiver.recv().await.map(|update| (update, receiver))
-                });
-                let mut client = router.client.clone();
-                let address = router.address.clone();
-                let task = tokio::spawn(async move {
-                    client.update_timetable(updates).await.unwrap_or_else(|e| {
-                        panic!("The timetable stream to the router {address} failed: {e}")
-                    });
-                });
-                TimetableStream { sender, task }
+
+        let mut taken_receivers_per_connection = Vec::new();
+
+        // for every timetable connection, send the update
+        for connection in &mut self.timetable_connections {
+            // initiate the stream
+            let stream = connection.stream.get_or_insert_with(|| {
+                TimetableStream::new(connection.client.clone(), connection.address.clone())
             });
-            for update in &updates {
+
+            // send each updates to the router, with a oneshot sender for the last one
+            for (i, update) in updates.iter().enumerate() {
+                // Only the last update of the message is acknowledged: the earlier ones of the
+                // same stream have been pulled before it.
+                let taken_by_router = if taken_sender.is_some() && i + 1 == updates.len() {
+                    let (sender, receiver) = oneshot::channel();
+                    taken_receivers_per_connection.push(receiver);
+                    Some(sender)
+                } else {
+                    None
+                };
                 // If the call has ended, its task has panicked and the shutdown reports it.
-                let _ = stream.sender.send(update.clone());
+                let _ = stream.sender.send((update.clone(), taken_by_router));
             }
+        }
+
+        // Fire the taken sender.
+        if let Some(taken) = taken_sender {
+            // Fires once all routers have taken the message. If a stream has ended, the sender of
+            // its receiver is dropped, and so is `taken`, which the waiting snapshot thread reports.
+            tokio::spawn(async move {
+                let results = futures::future::join_all(taken_receivers_per_connection).await;
+                if results.iter().all(|r| r.is_ok()) {
+                    let _ = taken.send(());
+                }
+            });
         }
     }
 }

@@ -3,8 +3,7 @@ use matsim_rust::external_services::routing::{
     InternalRoutingRequestPayload, InternalRoutingResponse, RoutingAdapterMessage,
 };
 use matsim_rust::external_services::{
-    AdapterHandle, AdapterHandleBuilder, AsyncExecutor, ExternalServiceType, RequestAdapter,
-    RequestAdapterFactory,
+    AdapterHandle, AsyncExecutor, ExternalServiceType, RequestAdapter, RequestAdapterFactory,
 };
 use matsim_rust::simulation::config::{CommandLineArgs, Config, StrategySettingBuilder};
 use matsim_rust::simulation::controller::controller::ControllerBuilder;
@@ -23,7 +22,7 @@ use matsim_rust::simulation::scenario::{Coordinate, Scenario};
 use matsim_rust::simulation::time::SimTime;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use tracing::info;
 
 // in the adaptive mod we are still using the binpb files
@@ -184,7 +183,6 @@ fn equil_adaptive_planning_without_external_service_panics() {
         expected_events,
         ExternalServices::default(),
         vec![],
-        Arc::new(Barrier::new(1)),
     );
 }
 
@@ -198,11 +196,9 @@ fn equil_adaptive_planning_single_part_matches_expected_events() {
 
     let config = Config::from_args(CommandLineArgs::new_with_path(config_path));
 
-    let parts = config.partitioning().num_parts + 1;
-    let barrier = Arc::new(Barrier::new(parts as usize));
-    let executor = AsyncExecutor::from_config(&config, barrier.clone());
+    let executor = AsyncExecutor::from_config(&config);
 
-    let (handle, send, shutdown) = executor.spawn_thread("routing_adapter", mock_routing_adapter);
+    let (handle, send) = executor.spawn_thread("routing_adapter", mock_routing_adapter);
 
     let mut map: HashMap<ExternalServiceType, RequestSender> = HashMap::new();
     map.insert(
@@ -210,20 +206,7 @@ fn equil_adaptive_planning_single_part_matches_expected_events() {
         Arc::new(send).into(),
     );
 
-    execute_adaptive(
-        test_dir,
-        config,
-        expected_events,
-        map.into(),
-        vec![
-            AdapterHandleBuilder::default()
-                .handle(handle)
-                .shutdown_sender(shutdown)
-                .build()
-                .unwrap(),
-        ],
-        barrier,
-    );
+    execute_adaptive(test_dir, config, expected_events, map.into(), vec![handle]);
 }
 
 #[deterministic_id_test(matsim_rust)]
@@ -236,10 +219,9 @@ fn equil_adaptive_planning_two_parts_matches_expected_events() {
 
     let config = Config::from_args(CommandLineArgs::new_with_path(config_path));
 
-    let barrier = Arc::new(Barrier::new((config.partitioning().num_parts + 1) as usize));
-    let executor = AsyncExecutor::from_config(&config, barrier.clone());
+    let executor = AsyncExecutor::from_config(&config);
 
-    let (handle, send, shutdown) = executor.spawn_thread("routing_adapter", mock_routing_adapter);
+    let (handle, send) = executor.spawn_thread("routing_adapter", mock_routing_adapter);
 
     let mut map: HashMap<ExternalServiceType, RequestSender> = HashMap::new();
     map.insert(
@@ -247,20 +229,7 @@ fn equil_adaptive_planning_two_parts_matches_expected_events() {
         Arc::new(send).into(),
     );
 
-    execute_adaptive(
-        test_dir,
-        config,
-        expected_events,
-        map.into(),
-        vec![
-            AdapterHandleBuilder::default()
-                .handle(handle)
-                .shutdown_sender(shutdown)
-                .build()
-                .unwrap(),
-        ],
-        barrier,
-    );
+    execute_adaptive(test_dir, config, expected_events, map.into(), vec![handle]);
 }
 
 #[derive(Default)]
@@ -328,7 +297,6 @@ fn execute_adaptive(
     expected_events: &str,
     map: ExternalServices,
     adapter_handles: Vec<AdapterHandle>,
-    global_barrier: Arc<Barrier>,
 ) {
     let f = |pop: &mut Population| {
         let agent = pop.persons.get_mut(&Id::create("1")).unwrap();
@@ -352,7 +320,6 @@ fn execute_adaptive(
         .agent_sources(vec![Arc::new(PreplanningHorizonAgentSource::default())])
         .external_services(map)
         .adapter_handles(adapter_handles)
-        .global_barrier(global_barrier)
         .build()
         .unwrap();
     controller.run();

@@ -1,3 +1,5 @@
+use crate::external_services::routing::RoutingAdapterMessage;
+use crate::external_services::routing::timetable_adapter::send_timetable_fn;
 use crate::simulation::config::TransitSimulation;
 use crate::simulation::controller::controller::Extension;
 use crate::simulation::events::{
@@ -42,9 +44,8 @@ pub struct PartitionReportMessage {
 pub enum SnapshotInput {
     /// A new iteration starts; the thread starts again from snapshot 0.
     ///
-    /// The thread hands [`TimetableMessage::IterationStart`] to its output and then sends `()` on
-    /// `response_sender`. The sender of this input waits for that before the mobsim starts, so that all
-    /// requests of the iteration reach the receiver of the output after its `IterationStart`.
+    /// The response gets sent once the gRPC streams to all routers have taken the message (see
+    /// [`send_timetable_fn`]).
     IterationStart {
         /// The iteration that starts.
         iteration: u32,
@@ -252,9 +253,9 @@ fn base_timetable(schedule: &TransitSimSchedule, ticks_per_second: u32) -> BaseT
     BaseTimetable { routes }
 }
 
-/// Starts the snapshot thread, which sends snapshot 0 to `output` first.
+/// Starts the snapshot thread, which sends snapshot 0 to `send_timetable_fn` first.
 ///
-/// `output` receives the messages in order. The thread ends when all senders of the returned
+/// `send_timetable_fn` receives the messages in order. The thread ends when all senders of the returned
 /// channel are dropped.
 fn spawn_snapshot_thread(
     schedule: Arc<TransitSimSchedule>,
@@ -349,17 +350,19 @@ impl SnapshotThread {
 }
 
 /// An extension for [`ControllerBuilder::extension`] that takes a snapshot of the transit
-/// forecast every `interval` of simulated time and hands [`TimetableMessage`]s to `output`:
+/// forecast every `interval` of simulated time and hands [`TimetableMessage`]s to the routing
+/// adapter behind `adapter`, a
+/// [`TimetableRoutingAdapter`](crate::external_services::routing::timetable_adapter::TimetableRoutingAdapter):
 /// snapshot 0 once when the thread starts, then an `IterationStart` before each mobsim and the
 /// changes of each snapshot. Requires schedule-based
 /// transit; the extension panics otherwise. The thread starts when the controller is built.
 ///
-/// The mobsim of an iteration starts only once its `IterationStart` has been handed to `output`:
-/// the listener at `BeforeMobsim` waits for the snapshot thread. So all requests of the
-/// iteration, which the workers send to the routers' adapter directly, name a version of it.
+/// The mobsim of an iteration starts only once the gRPC streams to all routers have taken its
+/// `IterationStart`: the listener at `BeforeMobsim` waits for the snapshot thread. So all requests
+/// of the iteration, which the workers send to the routers' adapter directly, name a version of it.
 pub fn timetable_snapshots(
     interval: Duration,
-    send_timetable_fn: impl FnMut(TimetableMessage) + Send + 'static,
+    adapter: tokio::sync::mpsc::Sender<RoutingAdapterMessage>,
 ) -> (
     impl FnOnce(&ControllerScenario) -> Extension + 'static,
     SnapshotThread,
@@ -383,7 +386,7 @@ pub fn timetable_snapshots(
             config.qsim().ticks_per_second,
             interval,
             num_parts,
-            send_timetable_fn,
+            send_timetable_fn(adapter),
         );
         *slot.lock().unwrap() = Some(handle);
 
@@ -414,8 +417,9 @@ pub fn timetable_snapshots(
                                 response_sender,
                             })
                             .unwrap();
-                        // Returning starts the workers, so wait until the routers know the
-                        // iteration.
+                        // Returning starts the workers, so wait until the output has accepted
+                        // `IterationStart`; with the routing adapter, until the routers' gRPC
+                        // streams have taken it.
                         acknowledgement.recv().unwrap();
                     }
                 });
