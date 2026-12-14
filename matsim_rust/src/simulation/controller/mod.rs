@@ -625,7 +625,7 @@ impl MobsimWorker {
         if !self.reached_initial_barrier {
             let size = self.scenario_core.config.partitioning().num_parts;
             info!(
-                "Process #{} (0-indexed) of {} processes has arrived at initial barrier. Waiting for other processes and potential external services to reach global barrier.",
+                "Process #{} (0-indexed) of {} processes has arrived at initial barrier. Waiting for the other processes to reach the global barrier.",
                 self.rank, size
             );
             self.global_barrier.wait();

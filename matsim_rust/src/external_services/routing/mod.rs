@@ -34,7 +34,14 @@ pub struct InternalRoutingRequest {
 #[derive(Debug)]
 pub enum RoutingAdapterMessage {
     Request(InternalRoutingRequest),
-    Timetable(TimetableMessage),
+    /// A message of the snapshot thread for the timetable of the routers.
+    Timetable {
+        message: TimetableMessage,
+        /// If set, the adapter sends `()` once all routers have taken the message, i.e. once the
+        /// HTTP/2 connection of every router has pulled it from its stream. If a stream ends
+        /// before that, the sender is dropped instead.
+        taken_sender: Option<Sender<()>>,
+    },
 }
 
 impl RequestToAdapter for RoutingAdapterMessage {}
@@ -213,7 +220,7 @@ impl RequestAdapter<RoutingAdapterMessage> for RoutingServiceAdapter {
     fn on_request(&mut self, message: RoutingAdapterMessage) {
         let internal_req = match message {
             RoutingAdapterMessage::Request(req) => req,
-            RoutingAdapterMessage::Timetable(message) => {
+            RoutingAdapterMessage::Timetable { message, .. } => {
                 // The timetable stream to the routers does not exist yet.
                 tracing::debug!(?message, "Dropping timetable message");
                 return;

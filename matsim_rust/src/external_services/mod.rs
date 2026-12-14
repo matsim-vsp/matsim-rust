@@ -1,9 +1,9 @@
 use crate::simulation::config::Config;
 use crate::simulation::logging::init_std_out_logging_thread_local;
-use derive_builder::Builder;
 use futures::future::join_all;
 use std::fmt::Debug;
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::mpsc::{Receiver as ReadyReceiver, Sender as ReadySender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::thread::JoinHandle;
 use tokio::sync::mpsc;
@@ -15,13 +15,33 @@ pub mod routing;
 /// This trait is a marker trait for requests that can be sent to an adapter.
 pub trait RequestToAdapter: Debug + Send {}
 
-/// This struct is a wrapper around the JoinHandle of the adapter thread. Additionally, it holds a shutdown sender for the adapter.
-/// The purpose of this struct is to manage the lifecycle of the adapter thread, allowing for sending shutdown signals before waiting for the thread to finish.
-#[derive(Debug, Builder)]
-#[builder(pattern = "owned")]
+/// This struct is a wrapper around the JoinHandle of the adapter thread. Additionally, it holds a shutdown sender for the adapter
+/// and the readiness signal of the adapter.
+/// The purpose of this struct is to manage the lifecycle of the adapter thread: waiting until the adapter is ready, and sending
+/// shutdown signals before waiting for the thread to finish.
+#[derive(Debug)]
 pub struct AdapterHandle {
     pub(super) handle: JoinHandle<()>,
     pub(super) shutdown_sender: tokio::sync::watch::Sender<bool>,
+    name: String,
+    /// Receives `()` once the adapter has been built; `None` after that signal has been received.
+    ready: Option<ReadyReceiver<()>>,
+}
+
+impl AdapterHandle {
+    /// Blocks until the adapter has been built, e.g. connected to its external service. The first call waits for the
+    /// signal, later calls return at once.
+    ///
+    /// # Panics
+    /// If the adapter thread ended or panicked before it was ready.
+    pub fn wait_until_ready(&mut self) {
+        if let Some(ready) = &self.ready {
+            if ready.recv().is_err() {
+                panic!("adapter {} stopped before it was ready", self.name);
+            }
+            self.ready = None;
+        }
+    }
 }
 
 /// This enum defines the types of external services that can be used in the simulation.
@@ -63,9 +83,10 @@ pub trait RequestAdapter<T: RequestToAdapter> {
 ///
 /// On its thread, the executor
 /// 1. builds the adapter with the [`RequestAdapterFactory`],
-/// 2. waits at `barrier`, the global barrier of the controller. The mobsim workers wait there once before their first
-///    iteration, so the mobsim starts only when the adapter is ready, and the time measured for the mobsim does not
-///    include waiting for the external service.
+/// 2. signals that it is ready, see [`AdapterHandle::wait_until_ready`]. The controller waits for this signal before
+///    its first iteration, so the time measured for the mobsim does not include waiting for the external service.
+///    The thread does not wait itself: messages that were sent before the mobsim starts (e.g. the base timetable) are
+///    processed as soon as the adapter is connected.
 /// 3. hands every request to [`RequestAdapter::on_request`] until the shutdown signal arrives. The adapter answers
 ///    them in async tasks on the runtime, which has `worker_threads` threads.
 /// 4. on the shutdown signal calls [`RequestAdapter::on_shutdown`], waits for the tasks that it put into
@@ -73,7 +94,6 @@ pub trait RequestAdapter<T: RequestToAdapter> {
 #[derive(Debug)]
 pub struct AsyncExecutor {
     worker_threads: u32,
-    barrier: Arc<Barrier>,
     // This field holds shutdown handles and will be filled if shutdown is called.
     shutdown_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
@@ -84,16 +104,24 @@ impl AsyncExecutor {
         self,
         name: &str,
         request_adapter_factory: F,
-    ) -> (JoinHandle<()>, Sender<R>, tokio::sync::watch::Sender<bool>) {
+    ) -> (AdapterHandle, Sender<R>) {
         let (send, recv) = request_adapter_factory.request_channel(10000);
         let (send_sd, recv_sd) = self.shutdown_channel();
 
+        let (ready_send, ready_recv) = std::sync::mpsc::channel();
+
         let handle = thread::Builder::new()
             .name(name.into())
-            .spawn(move || self.execute_adapter(recv, request_adapter_factory, recv_sd))
+            .spawn(move || self.execute_adapter(recv, request_adapter_factory, recv_sd, ready_send))
             .unwrap();
 
-        (handle, send, send_sd)
+        let adapter_handle = AdapterHandle {
+            handle,
+            shutdown_sender: send_sd,
+            name: name.into(),
+            ready: Some(ready_recv),
+        };
+        (adapter_handle, send)
     }
 
     /// This function executes the adapter in a separate thread with its own tokio runtime.
@@ -102,6 +130,7 @@ impl AsyncExecutor {
         mut receiver: Receiver<T>,
         req_adapter_factory: impl RequestAdapterFactory<T>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
+        ready: ReadySender<()>,
     ) {
         let _guard = init_std_out_logging_thread_local();
         info!("Starting adapter");
@@ -121,7 +150,7 @@ impl AsyncExecutor {
 
         rt.block_on(async move {
             let mut req_adapter = req_adapter_factory.build().await;
-            self.barrier.wait();
+            let _ = ready.send(());
 
             loop {
                 tokio::select! {
@@ -175,18 +204,16 @@ impl AsyncExecutor {
         tokio::sync::watch::channel(false)
     }
 
-    pub fn new(worker_threads: u32, barrier: Arc<Barrier>) -> Self {
+    pub fn new(worker_threads: u32) -> Self {
         Self {
             worker_threads,
-            barrier,
             shutdown_handles: Arc::new(Mutex::new(vec![])),
         }
     }
 
-    pub fn from_config(config: &Config, barrier: Arc<Barrier>) -> Self {
+    pub fn from_config(config: &Config) -> Self {
         Self {
             worker_threads: config.computational_setup().adapter_worker_threads,
-            barrier,
             shutdown_handles: Arc::new(Mutex::new(vec![])),
         }
     }
@@ -200,24 +227,17 @@ impl AsyncExecutor {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
-    use std::thread;
-    use tokio::sync::mpsc;
 
     #[test]
     fn test_execute_adapter() {
-        let (tx, rx) = mpsc::channel(10);
         let counter = Arc::new(Mutex::new(0));
         let handler = MockRequestAdapterBuilder(counter.clone());
-        let (shutdown_send, shutdown_recv) = tokio::sync::watch::channel(false);
+        let (mut adapter_handle, tx) = AsyncExecutor::new(1).spawn_thread("mock", handler);
 
-        // Spawn the adapter in a separate task
-        let handle = thread::spawn(move || {
-            AsyncExecutor::new(1, Arc::new(Barrier::new(1))).execute_adapter(
-                rx,
-                handler,
-                shutdown_recv,
-            );
-        });
+        // The adapter signals that it is ready without any barrier.
+        adapter_handle.wait_until_ready();
+        // A second call returns at once.
+        adapter_handle.wait_until_ready();
 
         // Send a request
         let (send, recv) = tokio::sync::oneshot::channel();
@@ -230,9 +250,29 @@ mod tests {
         let string = recv.blocking_recv().unwrap();
         assert_eq!(string, String::from("Ok"));
         assert_eq!(*counter.lock().unwrap(), 1);
-        shutdown_send.send(true).unwrap();
+        adapter_handle.shutdown_sender.send(true).unwrap();
 
-        handle.join().unwrap();
+        adapter_handle.handle.join().unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "adapter failing stopped before it was ready")]
+    fn wait_until_ready_panics_if_the_adapter_fails() {
+        let (mut adapter_handle, _tx) =
+            AsyncExecutor::new(1).spawn_thread("failing", FailingFactory);
+        // The thread panics in `build`, which drops the sender of the signal, so this does not hang.
+        adapter_handle.wait_until_ready();
+    }
+
+    struct FailingFactory;
+
+    impl RequestAdapterFactory<MockRequest> for FailingFactory {
+        async fn build(self) -> impl RequestAdapter<MockRequest> {
+            if true {
+                panic!("cannot connect");
+            }
+            MockRequestAdapter(Arc::new(Mutex::new(0)))
+        }
     }
 
     #[derive(Debug)]

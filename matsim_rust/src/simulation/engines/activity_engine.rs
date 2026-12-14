@@ -772,7 +772,7 @@ mod tests {
         std::thread::spawn(move || {
             let request = recv.blocking_recv().map(|message| match message {
                 RoutingAdapterMessage::Request(request) => request,
-                RoutingAdapterMessage::Timetable(_) => panic!("unexpected timetable message"),
+                RoutingAdapterMessage::Timetable { .. } => panic!("unexpected timetable message"),
             });
             assert!(request.is_some());
 
