@@ -819,22 +819,6 @@ impl InternalLeg {
             attributes: InternalAttributes::default(),
         }
     }
-
-    pub fn travel_time(&self) -> Duration {
-        if let Some(leg_trav_time) = self.trav_time {
-            leg_trav_time
-        } else {
-            self.route
-                .as_ref()
-                .unwrap()
-                .as_generic()
-                .trav_time
-                .unwrap_or_else(|| {
-                    panic!("Neither leg nor route travel time is set for this leg. The mode of this leg is: {}. \
-                    If this is a teleported mode, the travel time must be present. Leg: {:?}", self.mode, self);
-                })
-        }
-    }
 }
 
 impl FromIOPerson<IOLeg> for InternalLeg {

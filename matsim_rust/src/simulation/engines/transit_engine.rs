@@ -368,7 +368,9 @@ impl TransitEngine {
                 .build()
                 .unwrap(),
         );
-        vehicle.driver_mut().notify_stop_arrived(now);
+        vehicle
+            .driver_mut()
+            .notify_stop_arrived(&mut self.comp_env, now);
 
         let due = DepartureTracker {
             stop: stop.clone(),
@@ -554,7 +556,7 @@ impl TransitEngine {
         let earliest_arrival = next;
         vehicle
             .driver_mut()
-            .notify_stop_departed(earliest_arrival, now);
+            .notify_stop_departed(&mut self.comp_env, earliest_arrival, now);
         let to = self.schedule.stop_partition(vehicle.driver().stop());
         if to == self.rank {
             let order = order(&vehicle);
@@ -670,7 +672,7 @@ impl TransitEngine {
                     .build()
                     .unwrap(),
             );
-            passenger.notify_left_vehicle(doors_used_until);
+            passenger.notify_left_vehicle(comp_env, doors_used_until);
             doors_used_until += SimTime::from_duration(ALIGHTING_TIME);
             true
         });
@@ -1207,8 +1209,12 @@ mod tests {
         ) -> bool {
             self.inner.wants_to_alight(comp_env, stop, now)
         }
-        fn notify_left_vehicle(&mut self, now: SimTime) {
-            self.inner.notify_left_vehicle(now);
+        fn notify_left_vehicle(
+            &mut self,
+            comp_env: &mut ThreadLocalComputationalEnvironment,
+            now: SimTime,
+        ) {
+            self.inner.notify_left_vehicle(comp_env, now);
         }
         fn notify_vehicle_departed(
             &mut self,

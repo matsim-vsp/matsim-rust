@@ -133,7 +133,7 @@ pub trait ActivityLogic: SimulationAgentLogic {
         end_time: SimTime,
         now: SimTime,
     );
-    fn notify_finished(&mut self, now: SimTime);
+    fn notify_finished(&mut self, comp_env: &mut ThreadLocalComputationalEnvironment, now: SimTime);
     fn finish_activity(self: Box<Self>, now: SimTime) -> NextPhase;
 }
 
@@ -173,7 +173,11 @@ pub trait TeleportationLogic: LegLogic {
     fn distance(&self) -> Option<f64>;
     /// `Some` for a PT route, whose arrival event carries the transit data.
     fn transit(&self) -> Option<TransitTeleportation<'_>>;
-    fn notify_begin_teleportation(&mut self, now: SimTime);
+    fn notify_begin_teleportation(
+        &mut self,
+        comp_env: &mut ThreadLocalComputationalEnvironment,
+        now: SimTime,
+    );
 }
 
 pub trait PassengerLogic: LegLogic {
@@ -197,7 +201,11 @@ pub trait PassengerLogic: LegLogic {
         now: SimTime,
     ) -> bool;
     /// The agent has left the vehicle at the stop where it alighted.
-    fn notify_left_vehicle(&mut self, now: SimTime);
+    fn notify_left_vehicle(
+        &mut self,
+        comp_env: &mut ThreadLocalComputationalEnvironment,
+        now: SimTime,
+    );
     /// The vehicle of the agent departs from a stop; the agent stays in it at least to the next
     /// stop. Does nothing by default.
     fn notify_vehicle_departed(
@@ -254,10 +262,19 @@ pub trait TransitDriverLogic: LegLogic {
     /// The departure from [`Self::stop`] according to the schedule, for the delay of the departure
     /// event.
     fn scheduled_departure(&self) -> SimTime;
-    fn notify_stop_arrived(&mut self, now: SimTime);
+    fn notify_stop_arrived(
+        &mut self,
+        comp_env: &mut ThreadLocalComputationalEnvironment,
+        now: SimTime,
+    );
     /// The vehicle left the current stop for the next one, which it reaches at `earliest_arrival`
     /// at the earliest. Never called at the last stop.
-    fn notify_stop_departed(&mut self, earliest_arrival: SimTime, now: SimTime);
+    fn notify_stop_departed(
+        &mut self,
+        comp_env: &mut ThreadLocalComputationalEnvironment,
+        earliest_arrival: SimTime,
+        now: SimTime,
+    );
 }
 
 /// The data of a PT teleportation arrival event, without exposing the route type.

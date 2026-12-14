@@ -10,6 +10,7 @@ use crate::simulation::agents::agent::{
     LegAgent, LegLogic, NetworkDriverAgent, NextPhase, PassengerAgent, TeleportationAgent,
     TransitDriverAgent, TransitDriverLogic,
 };
+use crate::simulation::controller::ThreadLocalComputationalEnvironment;
 use crate::simulation::id::Id;
 use crate::simulation::population::agent_source::{AgentSet, AgentSource};
 use crate::simulation::pt::driver::{DriverStart, PlannedDriver, PlannedStart, WaitingDriver};
@@ -328,13 +329,23 @@ impl TransitDriverLogic for StopDelayDriver {
     fn scheduled_departure(&self) -> SimTime {
         self.planned_driver_delegate.scheduled_departure()
     }
-    fn notify_stop_arrived(&mut self, now: SimTime) {
-        self.planned_driver_delegate.notify_stop_arrived(now);
+    fn notify_stop_arrived(
+        &mut self,
+        comp_env: &mut ThreadLocalComputationalEnvironment,
+        now: SimTime,
+    ) {
+        self.planned_driver_delegate
+            .notify_stop_arrived(comp_env, now);
         self.delay_departure();
     }
-    fn notify_stop_departed(&mut self, earliest_arrival: SimTime, now: SimTime) {
+    fn notify_stop_departed(
+        &mut self,
+        comp_env: &mut ThreadLocalComputationalEnvironment,
+        earliest_arrival: SimTime,
+        now: SimTime,
+    ) {
         self.planned_driver_delegate
-            .notify_stop_departed(earliest_arrival, now);
+            .notify_stop_departed(comp_env, earliest_arrival, now);
         self.delay_arrival();
     }
 }

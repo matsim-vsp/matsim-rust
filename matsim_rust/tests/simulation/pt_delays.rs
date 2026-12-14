@@ -490,6 +490,7 @@ fn a_passenger_reroutes_in_the_vehicle_before_a_missed_transfer() {
                 in_vehicle_rerouting: Some(InVehicleRerouting {
                     information_delay: INFORMATION_DELAY,
                 }),
+                early_requests: None,
             })])
             .add_agent_source(StopDelayDriverAgentSource)
             .extension(extension)

@@ -138,7 +138,12 @@ impl<S: DriverStart> ActivityLogic for WaitingDriver<S> {
         _now: SimTime,
     ) {
     }
-    fn notify_finished(&mut self, _now: SimTime) {}
+    fn notify_finished(
+        &mut self,
+        _comp_env: &mut ThreadLocalComputationalEnvironment,
+        _now: SimTime,
+    ) {
+    }
     fn finish_activity(self: Box<Self>, now: SimTime) -> NextPhase {
         let Self {
             schedule,
@@ -333,13 +338,22 @@ impl TransitDriverLogic for PlannedDriver {
         self.plan.scheduled[self.stop.index()].departure
     }
 
-    fn notify_stop_arrived(&mut self, now: SimTime) {
+    fn notify_stop_arrived(
+        &mut self,
+        _comp_env: &mut ThreadLocalComputationalEnvironment,
+        now: SimTime,
+    ) {
         self.next_time =
             apply_stop_time_constraints(self.plan.scheduled[self.stop.index()], now).departure;
     }
 
     /// Calculates the next arrival at the next stop after departing from the current stop.
-    fn notify_stop_departed(&mut self, earliest_arrival: SimTime, now: SimTime) {
+    fn notify_stop_departed(
+        &mut self,
+        _comp_env: &mut ThreadLocalComputationalEnvironment,
+        earliest_arrival: SimTime,
+        now: SimTime,
+    ) {
         assert!(
             !self.upcoming_stops().is_empty(),
             "Transit driver {} cannot depart from its last stop to another stop.",
@@ -411,7 +425,12 @@ impl ActivityLogic for FinishedDriver {
         _now: SimTime,
     ) {
     }
-    fn notify_finished(&mut self, _now: SimTime) {}
+    fn notify_finished(
+        &mut self,
+        _comp_env: &mut ThreadLocalComputationalEnvironment,
+        _now: SimTime,
+    ) {
+    }
     fn finish_activity(self: Box<Self>, _now: SimTime) -> NextPhase {
         panic!("Transit driver {} has finished its departure.", self.id)
     }
@@ -488,11 +507,15 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn arrived(driver: &mut TransitDriverAgent, now: u64) {
-        driver.notify_stop_arrived(SimTime::from_secs(now));
+        driver.notify_stop_arrived(&mut Default::default(), SimTime::from_secs(now));
     }
 
     pub(crate) fn departed(driver: &mut TransitDriverAgent, now: u64) {
-        driver.notify_stop_departed(SimTime::from_secs(now + 1), SimTime::from_secs(now));
+        driver.notify_stop_departed(
+            &mut Default::default(),
+            SimTime::from_secs(now + 1),
+            SimTime::from_secs(now),
+        );
     }
 
     /// The current stop and the next time.
@@ -554,9 +577,13 @@ pub(crate) mod tests {
             arrival: SimTime::from_secs(ten + 240),
             departure: SimTime::from_secs(ten + 300),
         };
-        driver.notify_stop_arrived(SimTime::from_secs(ten));
+        driver.notify_stop_arrived(&mut Default::default(), SimTime::from_secs(ten));
         assert_eq!(driver.next_time(), SimTime::from_secs(ten + 60));
-        driver.notify_stop_departed(SimTime::from_secs(ten + 181), SimTime::from_secs(ten + 180));
+        driver.notify_stop_departed(
+            &mut Default::default(),
+            SimTime::from_secs(ten + 181),
+            SimTime::from_secs(ten + 180),
+        );
         assert_eq!(driver.next_time(), SimTime::from_secs(ten + 360));
     }
 
@@ -576,7 +603,11 @@ pub(crate) mod tests {
     fn earliest_arrival_still_bounds_the_shifted_arrival() {
         let driver = &mut driver(SIX);
         arrived(driver, SIX);
-        driver.notify_stop_departed(SimTime::from_secs(SIX + 250), SimTime::from_secs(SIX + 20));
+        driver.notify_stop_departed(
+            &mut Default::default(),
+            SimTime::from_secs(SIX + 250),
+            SimTime::from_secs(SIX + 20),
+        );
         assert_eq!(("2a", SIX + 250), state(driver));
     }
 
