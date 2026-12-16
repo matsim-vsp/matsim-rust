@@ -582,8 +582,13 @@ impl TransitEngine {
             .iter()
             .map(|stop| scheduled_times(departure, stop))
             .collect();
-        let expected =
-            expected_times_after_departure(&scheduled, stop_index.index(), now, &self.clock);
+        let expected = expected_times_after_departure(
+            &scheduled,
+            stop_index.index(),
+            now,
+            &self.clock,
+            self.schedule.delay_recovery(),
+        );
         let stop = driver.stop().clone();
         let upcoming_stops = driver.upcoming_stops().to_vec();
         debug_assert_eq!(upcoming_stops.len(), expected.len());
@@ -749,7 +754,7 @@ mod tests {
         LegAgent, LegLogic, NetworkDriverAgent, NextPhase, PassengerAgent, PassengerLogic,
         TeleportationAgent, TransitDriverAgent, VehicleDeparture,
     };
-    use crate::simulation::config::TransitSimulation;
+    use crate::simulation::config::{DelayRecovery, TransitSimulation};
     use crate::simulation::controller::ThreadLocalComputationalEnvironment;
     use crate::simulation::events::{
         PersonEntersVehicleEvent, PersonLeavesVehicleEvent, VehicleArrivesAtFacilityEvent,
@@ -860,13 +865,17 @@ mod tests {
         let mut garage =
             Garage::from_file(&PathBuf::from("./assets/pt_tutorial/transitVehicles.xml"));
         give_each_departure_its_own_vehicle(&mut schedule, &mut garage);
-        Arc::new(TransitSimSchedule::build(
-            Arc::new(schedule),
-            &network,
-            &garage,
-            &Population::default(),
-            TransitSimulation::ScheduleBasedTeleportation,
-        ))
+        // These tests describe the engine with recovery at the stops.
+        Arc::new(
+            TransitSimSchedule::build(
+                Arc::new(schedule),
+                &network,
+                &garage,
+                &Population::default(),
+                TransitSimulation::ScheduleBasedTeleportation,
+            )
+            .with_delay_recovery(DelayRecovery::AtStops),
+        )
     }
 
     /// Runs the engines, one per partition, from 06:00 up to and including `until`. Each

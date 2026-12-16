@@ -4,6 +4,7 @@ use crate::simulation::agents::agent::{
     ActivityAgent, ActivityLogic, LegAgent, LegLogic, NetworkDriverAgent, NextPhase,
     PassengerAgent, TeleportationAgent, TransitDriverAgent, TransitDriverLogic,
 };
+use crate::simulation::config::DelayRecovery;
 use crate::simulation::controller::ThreadLocalComputationalEnvironment;
 use crate::simulation::id::Id;
 use crate::simulation::pt::schedule::{DepartureSequenceInRoute, TransitSimSchedule};
@@ -184,6 +185,8 @@ struct DriverPlan {
     stops: Vec<Id<TransitStopFacility>>,
     stop_links: Vec<Id<Link>>,
     scheduled: Vec<StopTimes>,
+    /// See [`TransitSimSchedule::delay_recovery`].
+    delay_recovery: DelayRecovery,
 }
 
 impl PlannedDriver {
@@ -224,8 +227,10 @@ impl PlannedDriver {
                 .iter()
                 .map(|stop| scheduled_times(departure, stop))
                 .collect(),
+            delay_recovery: schedule.delay_recovery(),
         };
-        let next_time = apply_stop_time_constraints(plan.scheduled[0], now).arrival;
+        let next_time =
+            apply_stop_time_constraints(plan.scheduled[0], now, plan.delay_recovery).arrival;
         Self {
             plan,
             stop: StopIndexInRoute::FIRST,
@@ -343,8 +348,12 @@ impl TransitDriverLogic for PlannedDriver {
         _comp_env: &mut ThreadLocalComputationalEnvironment,
         now: SimTime,
     ) {
-        self.next_time =
-            apply_stop_time_constraints(self.plan.scheduled[self.stop.index()], now).departure;
+        self.next_time = apply_stop_time_constraints(
+            self.plan.scheduled[self.stop.index()],
+            now,
+            self.plan.delay_recovery,
+        )
+        .departure;
     }
 
     /// Calculates the next arrival at the next stop after departing from the current stop.
@@ -441,7 +450,7 @@ pub(crate) mod tests {
     use super::{PlannedDriver, PlannedStart, WaitingDriver};
     use crate::simulation::InternalAttributes;
     use crate::simulation::agents::agent::{TransitDriverAgent, TransitDriverLogic};
-    use crate::simulation::config::TransitSimulation;
+    use crate::simulation::config::{DelayRecovery, TransitSimulation};
     use crate::simulation::pt::schedule::{
         TransitSimSchedule, give_each_departure_its_own_vehicle,
     };
@@ -485,13 +494,15 @@ pub(crate) mod tests {
         let mut garage =
             Garage::from_file(&PathBuf::from("./assets/pt_tutorial/transitVehicles.xml"));
         give_each_departure_its_own_vehicle(&mut schedule, &mut garage);
+        // These tests describe the drivers with recovery at the stops.
         let schedule = TransitSimSchedule::build(
             Arc::new(schedule),
             &network,
             &garage,
             &Population::default(),
             TransitSimulation::ScheduleBasedTeleportation,
-        );
+        )
+        .with_delay_recovery(DelayRecovery::AtStops);
         assert_eq!("pt_Blue Line_1to3_01", schedule.driver(index).external());
         (schedule, index)
     }

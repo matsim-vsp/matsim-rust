@@ -1,4 +1,4 @@
-use crate::simulation::config::TransitSimulation;
+use crate::simulation::config::{DelayRecovery, TransitSimulation};
 use crate::simulation::id::Id;
 use crate::simulation::scenario::network::Network;
 use crate::simulation::scenario::population::{InternalPerson, Population};
@@ -67,6 +67,8 @@ pub struct TransitSimSchedule {
     stop_partitions: IntMap<Id<TransitStopFacility>, u32>,
     /// See [`Self::driver_activity_type`]. `None` for the empty schedule.
     driver_activity_type: Option<Id<String>>,
+    /// See [`Self::delay_recovery`].
+    delay_recovery: DelayRecovery,
 }
 
 impl TransitSimSchedule {
@@ -142,6 +144,7 @@ impl TransitSimSchedule {
             // Created here, so that the id does not depend on which partition creates its drivers
             // first.
             driver_activity_type: Some(Id::create(DRIVER_ACTIVITY_TYPE)),
+            delay_recovery: DelayRecovery::default(),
         };
         if simulation.needs_vehicle_per_departure() {
             result.assert_each_vehicle_serves_one_departure();
@@ -156,6 +159,18 @@ impl TransitSimSchedule {
 
     pub fn schedule(&self) -> &TransitSchedule {
         &self.schedule
+    }
+
+    /// Whether late vehicles recover their delay at the stops (`transit.delay_recovery`), for the
+    /// time rules of the drivers, the forecasts and the engine.
+    pub fn delay_recovery(&self) -> DelayRecovery {
+        self.delay_recovery
+    }
+
+    /// This schedule with `delay_recovery` instead of the default.
+    pub fn with_delay_recovery(mut self, delay_recovery: DelayRecovery) -> Self {
+        self.delay_recovery = delay_recovery;
+        self
     }
 
     /// The driver of the departure, who has no person.
