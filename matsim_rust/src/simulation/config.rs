@@ -565,6 +565,10 @@ pub struct Transit {
     /// [`TransitSimulation::ScheduleBasedTeleportation`], like MATSim's `transit.transitModes`.
     #[serde(default = "default_transit_passenger_modes")]
     pub passenger_modes: Vec<String>,
+    /// Whether transit vehicles recover delays at their stops, if `simulation` is
+    /// [`TransitSimulation::ScheduleBasedTeleportation`].
+    #[serde(default)]
+    pub delay_recovery: DelayRecovery,
 }
 
 impl Default for Transit {
@@ -574,6 +578,7 @@ impl Default for Transit {
             vehicles_path: None,
             simulation: TransitSimulation::default(),
             passenger_modes: default_transit_passenger_modes(),
+            delay_recovery: DelayRecovery::default(),
         }
     }
 }
@@ -602,6 +607,27 @@ impl TransitSimulation {
             Self::Teleported => false,
             Self::ScheduleBasedTeleportation => true,
         }
+    }
+}
+
+/// Whether a late transit vehicle recovers its delay at the stops, by the rule of
+/// [`apply_stop_time_constraints`](crate::simulation::pt::time_rules::apply_stop_time_constraints).
+#[derive(PartialEq, Eq, Debug, Clone, Copy, Serialize, Deserialize, Default)]
+pub enum DelayRecovery {
+    /// A late vehicle departs at its scheduled departure or, if later, at its arrival, so a halt
+    /// absorbs (part of) the delay.
+    AtStops,
+    /// A late vehicle halts at least as long as scheduled and departs with the delay of its
+    /// arrival, so it keeps its delay to the end of the route.
+    #[default]
+    None,
+}
+
+fn parse_delay_recovery(value: &str) -> DelayRecovery {
+    match value.to_lowercase().replace(['-', '_'], "").as_str() {
+        "atstops" => DelayRecovery::AtStops,
+        "none" => DelayRecovery::None,
+        _ => panic!("Invalid transit delay recovery: {}", value),
     }
 }
 
@@ -664,6 +690,10 @@ register_override!("transit.vehicles_path", |config, value| {
 
 register_override!("transit.simulation", |config, value| {
     config.transit_mut().simulation = parse_transit_simulation(value);
+});
+
+register_override!("transit.delay_recovery", |config, value| {
+    config.transit_mut().delay_recovery = parse_delay_recovery(value);
 });
 
 register_override!("facilities.path", |config, value| {

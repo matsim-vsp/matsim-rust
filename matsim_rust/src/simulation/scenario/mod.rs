@@ -344,6 +344,7 @@ impl From<Scenario> for ControllerScenario {
                     &scenario.population,
                     simulation,
                 )
+                .with_delay_recovery(scenario.config.transit().delay_recovery)
             }
         };
         Self {

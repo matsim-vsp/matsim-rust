@@ -17,6 +17,7 @@
 //!   handles it before its predecessor in a tick, because its driver's id is smaller, it leaves
 //!   in the next tick.
 
+use crate::simulation::config::DelayRecovery;
 use crate::simulation::id::Id;
 use crate::simulation::pt::schedule::{DepartureSequenceInRoute, TransitSimSchedule};
 use crate::simulation::pt::time_rules::{
@@ -63,6 +64,8 @@ pub struct TripForecast {
     start_time: SimTime,
     stops: Vec<Id<TransitStopFacility>>,
     scheduled_times: Vec<StopTimes>,
+    /// See [`TransitSimSchedule::delay_recovery`].
+    delay_recovery: DelayRecovery,
     clock: SimClock,
     /// The observed events in the order of the trip: arrival at stop 0, departure from stop 0,
     /// arrival at stop 1, and so on.
@@ -96,6 +99,7 @@ impl TripForecast {
                 .iter()
                 .map(|stop| scheduled_times(scheduled_departure, stop))
                 .collect(),
+            delay_recovery: schedule.delay_recovery(),
             clock: SimClock::new(ticks_per_second),
             observed_times: Vec::new(),
             forecast_times: Vec::new(),
@@ -221,7 +225,8 @@ impl TripForecast {
             let arrival_rule = if stop == 0 {
                 // the arrival rule is applied if there is no observed arrival yet.
                 // So take the one the driver would apply.
-                apply_stop_time_constraints(*scheduled, self.start_time).arrival
+                apply_stop_time_constraints(*scheduled, self.start_time, self.delay_recovery)
+                    .arrival
             } else {
                 let previous = &times[stop - 1];
                 let earliest = self.next_tick(previous.departure);
@@ -241,7 +246,8 @@ impl TripForecast {
             };
             let arrival = event_time(2 * stop, arrival_rule);
             // Like `PlannedDriver::notify_stop_arrived`.
-            let mut departure_rule = apply_stop_time_constraints(*scheduled, arrival).departure;
+            let mut departure_rule =
+                apply_stop_time_constraints(*scheduled, arrival, self.delay_recovery).departure;
             // Like `TransitEngine::depart`: a vehicle waits while its predecessor halts at the
             // same stop. In a tick, the engine handles due departures in the order of their
             // drivers' ids, so a vehicle handled before its halting predecessor leaves in the
@@ -418,7 +424,7 @@ impl ScheduleForecast {
 pub(crate) mod tests {
     use super::{RouteForecast, StopEventKind, StopObservation, TripChange, TripForecast};
     use crate::simulation::agents::agent::TransitDriverAgent;
-    use crate::simulation::config::TransitSimulation;
+    use crate::simulation::config::{DelayRecovery, TransitSimulation};
     use crate::simulation::id::Id;
     use crate::simulation::pt::driver::PlannedDriver;
     use crate::simulation::pt::driver::tests::{SIX, arrived, departed, tutorial_departure_with};
@@ -660,6 +666,7 @@ pub(crate) mod tests {
         let mut garage =
             Garage::from_file(&PathBuf::from("./assets/pt_tutorial/transitVehicles.xml"));
         give_each_departure_its_own_vehicle(&mut schedule, &mut garage);
+        // These tests describe the forecast with recovery at the stops.
         TransitSimSchedule::build(
             Arc::new(schedule),
             &network,
@@ -667,6 +674,7 @@ pub(crate) mod tests {
             &Population::default(),
             TransitSimulation::ScheduleBasedTeleportation,
         )
+        .with_delay_recovery(DelayRecovery::AtStops)
     }
 
     pub(crate) fn departure_of(schedule: &TransitSimSchedule, id: &str) -> DepartureIndex {
