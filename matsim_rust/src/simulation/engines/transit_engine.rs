@@ -25,7 +25,7 @@ use crate::simulation::time::{SimClock, SimTime, Tick};
 use crate::simulation::vehicles::TransitVehicle;
 use itertools::Itertools;
 use nohash_hasher::IntMap;
-use std::hash::{Hash, Hasher};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,10 +58,10 @@ pub(crate) struct TransitEngine {
     /// For each stop of a route on this partition, the vehicle of the route that arrives there
     /// next. Without an entry, it is the first, or all have arrived, so routes with one departure
     /// need none.
-    arrivals: IntMap<RouteStop, DepartureSequenceInRoute>,
+    arrivals: BTreeMap<RouteStop, DepartureSequenceInRoute>,
     /// The vehicles that reached a stop of their route before their predecessor, by sequence. They
     /// wait in front of the stop. Overtaking is rare, so this is usually empty.
-    blocked: IntMap<RouteStop, Vec<TransitVehicle>>,
+    blocked: BTreeMap<RouteStop, Vec<TransitVehicle>>,
 }
 
 /// A stop of a route, by its position in the route.
@@ -78,16 +78,6 @@ impl RouteStop {
         Self { route, stop }
     }
 }
-
-// `IntMap` hashes exactly one integer, so both fields are written as one. Both indices have 32
-// bits, so different keys write different values, as `Eq` requires.
-impl Hash for RouteStop {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u64(((self.route.index() as u64) << 32) | self.stop.index() as u64);
-    }
-}
-
-impl nohash_hasher::IsEnabled for RouteStop {}
 
 /// What leaves the transit engine in a step.
 #[derive(Default)]
@@ -172,8 +162,8 @@ impl TransitEngine {
             stops,
             new_passengers: Vec::new(),
             stops_to_be_processed: Vec::new(),
-            arrivals: IntMap::default(),
-            blocked: IntMap::default(),
+            arrivals: BTreeMap::new(),
+            blocked: BTreeMap::new(),
         }
     }
 
@@ -244,11 +234,8 @@ impl TransitEngine {
         for mut vehicle in self.approaching.drain() {
             agents.extend(vehicle.take_passengers());
         }
-        for (_, vehicles) in self
-            .blocked
-            .drain()
-            .sorted_unstable_by_key(|(stop, _)| *stop)
-        {
+        // In the order of the stops.
+        for (_, vehicles) in std::mem::take(&mut self.blocked) {
             for mut vehicle in vehicles {
                 agents.extend(vehicle.take_passengers());
             }
