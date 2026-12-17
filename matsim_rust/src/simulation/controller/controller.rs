@@ -493,8 +493,23 @@ impl Controller {
             .process_event(ControllerEvent::iteration_starts(is_last_iteration));
 
         let population = self.run_mobsim_phase(iteration, is_last_iteration, mobsim_workers);
-        let population =
+        let (population, experienced_plans) =
             self.run_scoring_phase(iteration, is_last_iteration, scoring_pool, population);
+
+        if let Some(experienced_plans) = experienced_plans
+            && self.config.scoring().write_experienced_plans
+            && self
+                .config
+                .controller()
+                .should_write_plans(iteration, is_last_iteration)
+        {
+            self.write_experienced_plans(
+                iteration,
+                is_last_iteration,
+                experienced_plans,
+                &population,
+            );
+        }
 
         if self
             .config
@@ -550,7 +565,7 @@ impl Controller {
         is_last_iteration: bool,
         scoring_pool: &ScoringPool,
         mut population: Population,
-    ) -> Population {
+    ) -> (Population, Option<Vec<PersonExperiences>>) {
         info!("Starting scoring phase for iteration {iteration}");
 
         self.controller_events_manager
@@ -561,7 +576,7 @@ impl Controller {
             for person in population.persons.values_mut() {
                 person.selected_plan_mut().score = None;
             }
-            return population;
+            return (population, None);
         }
 
         let mut experienced_plans = self.experienced_plan_collection.take(iteration);
@@ -578,25 +593,28 @@ impl Controller {
         scoring_pool.score_population(&mut experienced_plans, &mut population, iteration);
         info!("Finished scoring population in iteration {iteration}");
 
-        if self.config.scoring().write_experienced_plans
-            && self
-                .config
-                .controller()
-                .should_write_plans(iteration, is_last_iteration)
-        {
-            let output_path =
-                io::resolve_path(self.config.context(), &self.config.output().output_dir);
-            write_experienced_population(
-                experienced_plans,
-                &population,
-                &self.config,
-                &output_path,
-                iteration,
-                is_last_iteration,
-            );
-        }
+        (population, Some(experienced_plans))
+    }
 
-        population
+    /// Writes the experienced plans of the iteration. A span of its own, so that the scoring phase does not include
+    /// the writing.
+    #[tracing::instrument(level = "info", skip_all, fields(iteration = iteration))]
+    fn write_experienced_plans(
+        &self,
+        iteration: u32,
+        is_last_iteration: bool,
+        experienced_plans: Vec<PersonExperiences>,
+        population: &Population,
+    ) {
+        let output_path = io::resolve_path(self.config.context(), &self.config.output().output_dir);
+        write_experienced_population(
+            experienced_plans,
+            population,
+            &self.config,
+            &output_path,
+            iteration,
+            is_last_iteration,
+        );
     }
 
     #[tracing::instrument(level = "info", skip_all, fields(iteration = iteration))]
