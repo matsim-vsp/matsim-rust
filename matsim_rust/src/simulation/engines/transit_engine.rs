@@ -57,10 +57,7 @@ pub(crate) struct TransitEngine {
     stops_to_be_processed: Vec<Id<TransitStopFacility>>,
     /// For each stop of a route on this partition, the vehicle of the route that arrives there
     /// next. Without an entry, it is the first, or all have arrived, so routes with one departure
-    /// need none. Not an `IntMap`: its hasher takes the key as the hash, which does not suit a key of two
-    /// indices (hashbrown takes the bucket from the low and the tag from the top bits, so all entries
-    /// would crowd into few buckets). A `BTreeMap` iterates in the order of the keys, so the order
-    /// does not depend on the hasher.
+    /// need none.
     arrivals: BTreeMap<RouteStop, DepartureSequenceInRoute>,
     /// The vehicles that reached a stop of their route before their predecessor, by sequence. They
     /// wait in front of the stop. Overtaking is rare, so this is usually empty.
