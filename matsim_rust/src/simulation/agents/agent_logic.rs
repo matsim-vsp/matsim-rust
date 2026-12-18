@@ -96,6 +96,13 @@ pub struct InVehicleRerouting {
     /// g, the time by which information reaches the router. It must equal the information delay of
     /// the routing adapter, so that the router knows the delays that the passenger knows.
     pub information_delay: Duration,
+    /// Δ, the interval of the timetable snapshots. With it, the passenger asks at least g + Δ
+    /// before its expected arrival t_w at the transfer stop, i.e. before the snapshot that answers
+    /// it, floor((t_w - g) / Δ) * Δ, exists. So the router always has from that snapshot to t_w,
+    /// [g, g + Δ) of simulation time, as for the requests at activities. Without it, at least g
+    /// before t_w: a fresher prediction of t_w, but a request after the snapshot leaves the router
+    /// only t_w - now.
+    pub snapshot_interval: Option<Duration>,
 }
 
 /// The setting of agents who ask for the trip after their next activity already when they leave the
@@ -1135,7 +1142,8 @@ impl PassengerLogic for AdaptivePlanBasedSimulationLogic {
 
     /// A passenger who will likely miss its planned transfer asks the router for the rest of its
     /// trip from the transfer stop, at the latest departure of its vehicle that is still at least
-    /// g (the information delay) before the expected arrival t_w at the transfer stop. It adopts the
+    /// g (the information delay), or g + Δ with a snapshot interval Δ (see [`InVehicleRerouting`]),
+    /// before the expected arrival t_w at the transfer stop. It adopts the
     /// answer when it alights there, see `wants_to_alight`.
     fn notify_vehicle_departed(
         &mut self,
@@ -1166,19 +1174,20 @@ impl PassengerLogic for AdaptivePlanBasedSimulationLogic {
             return;
         };
 
-        // Decide at the last departure that is at least g before t_w: the next stop is the transfer
-        // stop, or the next departure is less than g before t_w. Earlier departures leave it to a
-        // later one, which knows more.
+        // Decide at the last departure that is at least the lead (g, or g + Δ) before t_w: the next
+        // stop is the transfer stop, or the next departure is less than the lead before t_w.
+        // Earlier departures leave it to a later one, which knows more.
+        let lead = setting.information_delay + setting.snapshot_interval.unwrap_or_default();
 
         // true if next stop is the transfer stop.
         let next_stop_arrival = position == 0;
 
         // true if next stop departure is too late for the information delay. Idea: wait as much as
         // one can in order to shoot the requests (otherwise, routing information might be outdated).
-        // This is the case if arrival - information_delay is less than the next departure time.
+        // This is the case if arrival - lead is less than the next departure time.
         // In this case, it couldn't be ensured that there is no busy waiting.
         let next_departure_too_late =
-            departure.expected[0].departure > arrival.saturating_sub(setting.information_delay);
+            departure.expected[0].departure > arrival.saturating_sub(lead);
         let latest = next_stop_arrival || next_departure_too_late;
         if !latest {
             return;

@@ -93,7 +93,10 @@ fn main() {
     let (extension, snapshots) = timetable_snapshots(interval, send);
     let in_vehicle_rerouting = args.in_vehicle_rerouting.then(|| {
         info!("pt passengers reroute in their vehicle, information delay {information_delay:?}.");
-        InVehicleRerouting { information_delay }
+        InVehicleRerouting {
+            information_delay,
+            snapshot_interval: None,
+        }
     });
     let early_requests = args.early_requests.map(|tolerance| {
         info!("agents ask early, tolerance {tolerance} s.");
