@@ -402,13 +402,16 @@ fn versioned_requests_reach_the_router() {
 /// interaction and the walk at center and the start of work are 60 s earlier (08:20:00 to 08:20:02
 /// instead of 08:21:00 to 08:21:02). Its walk and its wait at hub are the same, since the answer
 /// starts with the same walk and interaction as the plan.
+///
+/// With the snapshot interval set (lead g + Δ instead of g), the passenger asks at the same
+/// departure, since the next stop is hub, and the events are the same.
 #[deterministic_id_test(matsim_rust)]
 fn a_passenger_reroutes_in_the_vehicle_before_a_missed_transfer() {
     const INTERVAL: Duration = Duration::from_secs(60);
     const INFORMATION_DELAY: Duration = Duration::from_secs(120);
     const PASSENGER: &str = "transfers_with_two_minutes_at_hub";
 
-    for parts in [1, 2] {
+    for (parts, snapshot_interval) in [(1, None), (2, None), (1, Some(INTERVAL))] {
         let mut config = Config::from_args(CommandLineArgs::new_with_path(
             "./assets/pt_delays/pt_delays_config.yml",
         ));
@@ -416,8 +419,13 @@ fn a_passenger_reroutes_in_the_vehicle_before_a_missed_transfer() {
             config.partitioning_mut().num_parts = 2;
             config.partitioning_mut().method = PartitionMethod::None;
         }
+        let lead = if snapshot_interval.is_some() {
+            "_lead"
+        } else {
+            ""
+        };
         let output_dir = PathBuf::from(format!(
-            "./test_output/simulation/pt_delays_in_vehicle_rerouting_{parts}"
+            "./test_output/simulation/pt_delays_in_vehicle_rerouting_{parts}{lead}"
         ));
         config.output_mut().output_dir = output_dir.clone();
         let config = Arc::new(config);
@@ -458,6 +466,7 @@ fn a_passenger_reroutes_in_the_vehicle_before_a_missed_transfer() {
             .agent_sources(vec![Arc::new(PreplanningHorizonAgentSource {
                 in_vehicle_rerouting: Some(InVehicleRerouting {
                     information_delay: INFORMATION_DELAY,
+                    snapshot_interval,
                 }),
                 early_requests: None,
             })])
