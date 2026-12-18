@@ -39,7 +39,8 @@ pub(crate) fn scheduled_times(departure: &TransitDeparture, stop: &TransitRouteS
 /// Like SBB, a vehicle never arrives before `earliest_arrival` and never departs before its arrival
 /// or its scheduled departure. With [`DelayRecovery::AtStops`], a shorter halt can therefore absorb
 /// arrival delays. With [`DelayRecovery::None`], the vehicle halts at least as long as scheduled,
-/// so it departs with the delay of its arrival.
+/// so it departs with the delay of its arrival. In both cases it departs at its arrival at the
+/// earliest, also if the schedule wrongly has the departure before the arrival.
 pub(crate) fn apply_stop_time_constraints(
     scheduled: StopTimes,
     earliest_arrival: SimTime,
@@ -49,10 +50,11 @@ pub(crate) fn apply_stop_time_constraints(
     let departure = match recovery {
         DelayRecovery::AtStops => scheduled.departure.max(arrival),
         // The arrival is never before the scheduled arrival, so this is never before the
-        // scheduled departure.
-        DelayRecovery::None => {
-            scheduled.departure + SimTime::from_duration(arrival.duration_since(scheduled.arrival))
-        }
+        // scheduled departure. It is before the arrival if the schedule has the departure before
+        // the arrival, so the arrival bounds it as with recovery.
+        DelayRecovery::None => (scheduled.departure
+            + SimTime::from_duration(arrival.duration_since(scheduled.arrival)))
+        .max(arrival),
     };
     StopTimes { arrival, departure }
 }
@@ -159,6 +161,25 @@ mod tests {
             },
             times
         );
+    }
+
+    /// A schedule that wrongly departs before it arrives: the vehicle departs at its arrival.
+    #[test]
+    fn a_vehicle_departs_at_its_arrival_if_the_schedule_departs_before() {
+        let backwards = StopTimes {
+            arrival: secs(130),
+            departure: secs(100),
+        };
+        for recovery in [DelayRecovery::None, DelayRecovery::AtStops] {
+            assert_eq!(
+                StopTimes {
+                    arrival: secs(133),
+                    departure: secs(133),
+                },
+                apply_stop_time_constraints(backwards, secs(133), recovery),
+                "{recovery:?}"
+            );
+        }
     }
 
     #[test]
