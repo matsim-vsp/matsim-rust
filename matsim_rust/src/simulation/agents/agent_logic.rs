@@ -64,6 +64,10 @@ pub struct AdaptivePlanBasedSimulationLogic {
     // `notify_vehicle_departed`. It is read when the passenger alights at the transfer stop, not in
     // `notify_finished` like `route_receiver`.
     transfer_receiver: Option<Receiver<InternalRoutingResponse>>,
+    // With synchronous rerouting in the vehicle: the transfer stop of the request that the passenger
+    // decided to send, see `notify_vehicle_departed`. It is sent when the passenger alights at the
+    // transfer stop, see `wants_to_alight`.
+    pending_transfer_request: Option<Id<TransitStopFacility>>,
     // The plan element index of the pt leg that has asked for a rerouting in its vehicle, so that a
     // leg asks at most once. Later pt legs have other indices.
     asked_pt_leg: Option<usize>,
@@ -81,6 +85,7 @@ impl Debug for AdaptivePlanBasedSimulationLogic {
             .field("route_receiver", &self.route_receiver.is_some())
             .field("in_vehicle_rerouting", &self.in_vehicle_rerouting)
             .field("transfer_receiver", &self.transfer_receiver.is_some())
+            .field("pending_transfer_request", &self.pending_transfer_request)
             .field("asked_pt_leg", &self.asked_pt_leg)
             .field("early_requests", &self.early_requests)
             .field("early_answer", &self.early_answer.is_some())
@@ -103,6 +108,14 @@ pub struct InVehicleRerouting {
     /// before t_w: a fresher prediction of t_w, but a request after the snapshot leaves the router
     /// only t_w - now.
     pub snapshot_interval: Option<Duration>,
+    /// Synchronous rerouting, the reference for the asynchronous one: the passenger decides at the
+    /// same departure, but sends the request only when it alights at the transfer stop and waits
+    /// for the answer there. The request names the actual arrival (now) as its departure, as the
+    /// requests at activities with preplanning horizon 0 do, so its snapshot exists already. If the
+    /// vehicle arrives as expected, it is the same request as without this setting. It must not
+    /// name the expected arrival t_w: a vehicle delayed after the decision may arrive much later,
+    /// and the router no longer has the snapshot of t_w then.
+    pub synchronous: bool,
 }
 
 /// The setting of agents who ask for the trip after their next activity already when they leave the
@@ -582,6 +595,7 @@ impl AdaptivePlanBasedSimulationLogic {
             route_receiver: None,
             in_vehicle_rerouting: None,
             transfer_receiver: None,
+            pending_transfer_request: None,
             asked_pt_leg: None,
             early_requests: None,
             early_answer: None,
@@ -1120,6 +1134,11 @@ impl PassengerLogic for AdaptivePlanBasedSimulationLogic {
         now: SimTime,
     ) -> bool {
         let alight = self.delegate.wants_to_alight(comp_env, stop, now);
+        if alight && let Some(transfer_stop) = self.pending_transfer_request.take() {
+            // synchronous rerouting: ask for the rest of the trip from now on and wait for the
+            // answer below
+            self.call_router_from_transfer_stop(comp_env, &transfer_stop, now, now);
+        }
         if alight && let Some(receiver) = self.transfer_receiver.take() {
             let response = Self::receive(receiver);
             let transfer_link = comp_env
@@ -1144,7 +1163,8 @@ impl PassengerLogic for AdaptivePlanBasedSimulationLogic {
     /// trip from the transfer stop, at the latest departure of its vehicle that is still at least
     /// g (the information delay), or g + Δ with a snapshot interval Δ (see [`InVehicleRerouting`]),
     /// before the expected arrival t_w at the transfer stop. It adopts the
-    /// answer when it alights there, see `wants_to_alight`.
+    /// answer when it alights there, see `wants_to_alight`. With synchronous rerouting, it only
+    /// decides here and sends the request when it alights.
     fn notify_vehicle_departed(
         &mut self,
         comp_env: &mut ThreadLocalComputationalEnvironment,
@@ -1196,6 +1216,11 @@ impl PassengerLogic for AdaptivePlanBasedSimulationLogic {
         // Not asked yet: a later departure may show a larger delay.
         if boarding_time.is_some_and(|boarding| arrival.saturating_add(walk) <= boarding) {
             // If the agent can still reach the next leg in time, it does not ask for a new route.
+            return;
+        }
+        if setting.synchronous {
+            self.pending_transfer_request = Some(transfer_stop);
+            self.asked_pt_leg = Some(self.delegate.curr_plan_element);
             return;
         }
         self.call_router_from_transfer_stop(comp_env, &transfer_stop, arrival, departure.time);

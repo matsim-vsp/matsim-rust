@@ -96,6 +96,7 @@ fn main() {
         InVehicleRerouting {
             information_delay,
             snapshot_interval: None,
+            synchronous: false,
         }
     });
     let early_requests = args.early_requests.map(|tolerance| {
