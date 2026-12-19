@@ -404,14 +404,23 @@ fn versioned_requests_reach_the_router() {
 /// starts with the same walk and interaction as the plan.
 ///
 /// With the snapshot interval set (lead g + Δ instead of g), the passenger asks at the same
-/// departure, since the next stop is hub, and the events are the same.
+/// departure, since the next stop is hub, and the events are the same. With synchronous rerouting,
+/// the passenger sends the request only when it alights at hub. The feeder arrives there as
+/// expected, so the request names the same departure and snapshot, and the requests and the events
+/// are the same as without it.
 #[deterministic_id_test(matsim_rust)]
 fn a_passenger_reroutes_in_the_vehicle_before_a_missed_transfer() {
     const INTERVAL: Duration = Duration::from_secs(60);
     const INFORMATION_DELAY: Duration = Duration::from_secs(120);
     const PASSENGER: &str = "transfers_with_two_minutes_at_hub";
 
-    for (parts, snapshot_interval) in [(1, None), (2, None), (1, Some(INTERVAL))] {
+    let mut requests_by_case = Vec::new();
+    for (parts, snapshot_interval, synchronous) in [
+        (1, None, false),
+        (2, None, false),
+        (1, Some(INTERVAL), false),
+        (1, None, true),
+    ] {
         let mut config = Config::from_args(CommandLineArgs::new_with_path(
             "./assets/pt_delays/pt_delays_config.yml",
         ));
@@ -424,8 +433,9 @@ fn a_passenger_reroutes_in_the_vehicle_before_a_missed_transfer() {
         } else {
             ""
         };
+        let sync = if synchronous { "_sync" } else { "" };
         let output_dir = PathBuf::from(format!(
-            "./test_output/simulation/pt_delays_in_vehicle_rerouting_{parts}{lead}"
+            "./test_output/simulation/pt_delays_in_vehicle_rerouting_{parts}{lead}{sync}"
         ));
         config.output_mut().output_dir = output_dir.clone();
         let config = Arc::new(config);
@@ -442,7 +452,7 @@ fn a_passenger_reroutes_in_the_vehicle_before_a_missed_transfer() {
             },
         );
         let answer = answer_with_local_0800(&scenario, PASSENGER);
-        let (address, _, _) =
+        let (address, _, requests) =
             RecordingRouter::start_with_answers(HashMap::from([(PASSENGER.to_string(), answer)]));
 
         let executor = AsyncExecutor::from_config(&config);
@@ -467,6 +477,7 @@ fn a_passenger_reroutes_in_the_vehicle_before_a_missed_transfer() {
                 in_vehicle_rerouting: Some(InVehicleRerouting {
                     information_delay: INFORMATION_DELAY,
                     snapshot_interval,
+                    synchronous,
                 }),
                 early_requests: None,
             })])
@@ -484,7 +495,18 @@ fn a_passenger_reroutes_in_the_vehicle_before_a_missed_transfer() {
             output_dir.join("output_events"),
         )
         .unwrap();
+        requests_by_case.push(requests.lock().unwrap().clone());
     }
+    assert_eq!(
+        requests_by_case[0].len(),
+        1,
+        "Only the passenger asks: {:?}",
+        requests_by_case[0]
+    );
+    assert_eq!(
+        requests_by_case[3], requests_by_case[0],
+        "The synchronous request names the same departure and snapshot."
+    );
 }
 
 /// The answer of the router to the passenger: the plan elements of the passenger from the walk at
