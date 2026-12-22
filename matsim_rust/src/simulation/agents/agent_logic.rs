@@ -794,6 +794,17 @@ impl AdaptivePlanBasedSimulationLogic {
         Self::receive(receiver)
     }
 
+    /// Like `blocking_recv`, for the answer to a request from the vehicle (see `wants_to_alight`). A span of its own, so
+    /// that profiling can tell the two apart.
+    #[tracing::instrument(level = "trace", skip(receiver), fields(person_id = self.delegate.id().external()))]
+    fn blocking_recv_transfer(
+        &self,
+        receiver: Receiver<InternalRoutingResponse>,
+        _now: SimTime,
+    ) -> InternalRoutingResponse {
+        Self::receive(receiver)
+    }
+
     fn receive(receiver: Receiver<InternalRoutingResponse>) -> InternalRoutingResponse {
         let response = receiver
             .blocking_recv()
@@ -1140,7 +1151,7 @@ impl PassengerLogic for AdaptivePlanBasedSimulationLogic {
             self.call_router_from_transfer_stop(comp_env, &transfer_stop, now, now);
         }
         if alight && let Some(receiver) = self.transfer_receiver.take() {
-            let response = Self::receive(receiver);
+            let response = self.blocking_recv_transfer(receiver, now);
             let transfer_link = comp_env
                 .scenario_core()
                 .transit_schedule

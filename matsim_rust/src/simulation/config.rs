@@ -1659,6 +1659,11 @@ fn parse_compression_type(value: &str) -> CompressionType {
 pub struct ParquetProfilingLevel {
     #[serde(default = "default_profiling_level")]
     pub level: String,
+    /// Level of the spans of the routing requests (routing_process_<rank> files), if it differs from `level`. E.g.
+    /// `level: INFO` with `routing_level: TRACE` profiles the routing requests of every rank without the cost of all
+    /// other TRACE spans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_level: Option<String>,
     #[serde(default = "default_parquet_batch_size")]
     pub batch_size: usize,
 }
@@ -1671,25 +1676,38 @@ fn default_parquet_batch_size() -> usize {
 pub struct ProfilingLevel {
     #[serde(default = "default_profiling_level")]
     pub level: String,
+    /// See [`ParquetProfilingLevel::routing_level`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_level: Option<String>,
 }
 
 impl ProfilingLevel {
     pub fn create_tracing_level(&self) -> Level {
-        match self.level.as_str() {
-            "INFO" => Level::INFO,
-            "TRACE" => Level::TRACE,
-            _ => panic!("{} not yet implemented as profiling level!", self.level),
-        }
+        tracing_level(&self.level)
+    }
+
+    /// The level of the routing spans: `routing_level` if set, else `level`.
+    pub fn create_routing_tracing_level(&self) -> Level {
+        tracing_level(self.routing_level.as_ref().unwrap_or(&self.level))
     }
 }
 
 impl ParquetProfilingLevel {
     pub fn create_tracing_level(&self) -> Level {
-        match self.level.as_str() {
-            "INFO" => Level::INFO,
-            "TRACE" => Level::TRACE,
-            _ => panic!("{} not yet implemented as profiling level!", self.level),
-        }
+        tracing_level(&self.level)
+    }
+
+    /// The level of the routing spans: `routing_level` if set, else `level`.
+    pub fn create_routing_tracing_level(&self) -> Level {
+        tracing_level(self.routing_level.as_ref().unwrap_or(&self.level))
+    }
+}
+
+fn tracing_level(level: &str) -> Level {
+    match level {
+        "INFO" => Level::INFO,
+        "TRACE" => Level::TRACE,
+        _ => panic!("{} not yet implemented as profiling level!", level),
     }
 }
 
