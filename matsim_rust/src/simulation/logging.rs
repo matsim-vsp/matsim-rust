@@ -97,6 +97,9 @@ fn init_tracing(config: &Config, primary: bool, file_discriminant: &str, dir: &P
     // if we set profiling at all and if profiling is set to level trace, then each process creates an instrumenting file
     // if profiling level is set to INFO, only process 0 and the controller create an instrument file. This is important if we run on a lot of
     // processes, because then we spend a lot of computing time on creating instrument files for each process.
+    // The same holds for the routing file, by its own level (routing_level, by default the level): with level INFO and
+    // routing_level TRACE, every process writes the spans of its routing requests, but only process 0 and the controller
+    // the other spans.
     let instrument_dir = dir.join("instrument");
     let duration_file_name = format!("instrument_process_{file_discriminant}");
     let mut duration_path = instrument_dir.join(duration_file_name);
@@ -104,53 +107,55 @@ fn init_tracing(config: &Config, primary: bool, file_discriminant: &str, dir: &P
     let routing_file_name = format!("routing_process_{file_discriminant}");
     let mut routing_path = instrument_dir.join(routing_file_name);
 
+    let writes = |level: Level| level.eq(&Level::INFO) && primary || level.eq(&Level::TRACE);
+    let mut layers = FileLayers::new();
+
     match &config.output().profiling {
         Profiling::CSV(level_string) => {
             let level = level_string.create_tracing_level();
-            if level.eq(&Level::INFO) && primary || level.eq(&Level::TRACE) {
+            let routing_level = level_string.create_routing_tracing_level();
+            let (routing_filter, general_filter) = create_filter(level, routing_level);
+            if writes(level) {
                 duration_path.set_extension("csv");
-                routing_path.set_extension("csv");
                 let (general, general_guard) = SpanDurationToFileLayer::new_csv(&duration_path);
+                layers.general = Some((general, general_filter));
+                layers.writer_guards.push(Box::new(general_guard));
+            }
+            if writes(routing_level) {
+                routing_path.set_extension("csv");
                 let (routing, routing_guard) =
                     RoutingSpanDurationToFileLayer::new_csv(&routing_path);
-                let (routing_filter, general_filter) = create_filter(level);
-
-                FileLayers {
-                    general: Some((general, general_filter)),
-                    routing: Some((routing, routing_filter)),
-                    writer_guards: vec![Box::new(general_guard), Box::new(routing_guard)],
-                }
-            } else {
-                FileLayers::new()
+                layers.routing = Some((routing, routing_filter));
+                layers.writer_guards.push(Box::new(routing_guard));
             }
         }
         Profiling::Parquet(p) => {
             let level = p.create_tracing_level();
-            if level.eq(&Level::INFO) && primary || level.eq(&Level::TRACE) {
+            let routing_level = p.create_routing_tracing_level();
+            let (routing_filter, general_filter) = create_filter(level, routing_level);
+            if writes(level) {
                 duration_path.set_extension("parquet");
-                routing_path.set_extension("parquet");
                 let (general, general_guard) =
                     SpanDurationToFileLayer::new_parquet(&duration_path, p.batch_size);
+                layers.general = Some((general, general_filter));
+                layers.writer_guards.push(Box::new(general_guard));
+            }
+            if writes(routing_level) {
+                routing_path.set_extension("parquet");
                 let (routing, routing_guard) =
                     RoutingSpanDurationToFileLayer::new_parquet(&routing_path, p.batch_size);
-                let (routing_filter, general_filter) = create_filter(level);
-
-                FileLayers {
-                    general: Some((general, general_filter)),
-                    routing: Some((routing, routing_filter)),
-                    writer_guards: vec![Box::new(general_guard), Box::new(routing_guard)],
-                }
-            } else {
-                FileLayers::new()
+                layers.routing = Some((routing, routing_filter));
+                layers.writer_guards.push(Box::new(routing_guard));
             }
         }
-        _ => FileLayers::new(),
+        _ => {}
     }
+    layers
 }
 
-fn create_filter(level: Level) -> (EnvFilter, EnvFilter) {
+fn create_filter(level: Level, routing_level: Level) -> (EnvFilter, EnvFilter) {
     let routing_mod = "matsim_rust::simulation::agents::agent_logic";
-    let routing_filter = EnvFilter::new(format!("{}={}", routing_mod, level));
+    let routing_filter = EnvFilter::new(format!("{}={}", routing_mod, routing_level));
     let general_filter = EnvFilter::new(format!("{},{}=off", level, routing_mod));
     (routing_filter, general_filter)
 }

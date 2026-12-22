@@ -105,7 +105,10 @@ where
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         if let Some(id) = ctx.current_span().id() {
-            let span = ctx.span(id).expect("Span should be there!");
+            let Some(span) = ctx.span(id) else {
+                // the event is in a span that this layer does not record
+                return;
+            };
             let span_target = span.metadata().target();
             let module = span_target == event.metadata().target();
 
